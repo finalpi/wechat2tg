@@ -1,14 +1,11 @@
-import {Monitor} from 'lucide-react'
+import {useRef, useState} from 'react'
+import {Download, Monitor, Palette, Trash2, Upload} from 'lucide-react'
 import {CfArt, CfCheck, CfMoon, CfSun} from '@/components/campfire-icons'
+import {Alert, AlertDescription} from '@/components/ui/alert'
+import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger} from '@/components/ui/dialog'
-import {
-  ACCENT_OPTIONS,
-  BUBBLE_STYLE_OPTIONS,
-  LIGHT_SURFACE_OPTIONS,
-  SURFACE_OPTIONS,
-  type ThemeSystem,
-} from '@/lib/theme-system'
+import type {ThemeSystem} from '@/lib/theme-system'
 import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
@@ -17,25 +14,95 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
   const {
     theme,
     preference,
+    pluginId,
+    activePlugin,
+    plugins,
+    lightSurfaces,
+    darkSurfaces,
+    bubbleStyles,
+    accents,
     surface,
     lightSurface,
     bubbleStyle,
     accent,
     setPreference,
+    setPlugin,
     setSurface,
     setLightSurface,
     setBubbleStyle,
     setAccent,
+    importPluginJson,
+    removeCustomPlugin,
+    exportActivePluginJson,
   } = themeSystem
   const isDark = theme === 'dark'
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const [feedback, setFeedback] = useState<{tone: 'ok' | 'err'; text: string} | null>(null)
+
+  const activeSurfaces = isDark ? darkSurfaces : lightSurfaces
+  const activeSurfaceId = isDark ? surface : lightSurface
+
+  const handleImportFile = (file: File | undefined) => {
+    if (!file) return
+    if (file.size > 128 * 1024) {
+      setFeedback({tone: 'err', text: t('主题 JSON 文件不能超过 128 KB。', 'Theme JSON file cannot exceed 128 KB.')})
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      const raw = typeof reader.result === 'string' ? reader.result : ''
+      const res = importPluginJson(raw)
+      if (res.ok) {
+        setFeedback({
+          tone: 'ok',
+          text: res.replaced
+            ? t('已更新并启用自定义主题「{name}」。', 'Updated and activated "{name}".', {
+                name: isEn ? res.plugin.name.en : res.plugin.name.zh,
+              })
+            : t('已导入并启用主题「{name}」。', 'Imported and activated "{name}".', {
+                name: isEn ? res.plugin.name.en : res.plugin.name.zh,
+              }),
+        })
+      } else {
+        const msgMap: Record<typeof res.reason, string> = {
+          invalidJson: t('不是合法的 JSON 文件。', 'Invalid JSON format.'),
+          invalidId: t('主题 id 需为小写字母、数字、- 或 _（1-48 位）。', 'Theme id must be 1–48 lowercase letters, digits, - or _.'),
+          missingTokens: t('缺少有效的 CSS 变量（tokens.light / tokens.dark）。', 'Missing valid CSS tokens in tokens.light / tokens.dark.'),
+          unsafeCss: t('customCss 包含不安全的 CSS 指令，已拒绝导入。', 'Rejected unsafe directives in customCss.'),
+          builtinConflict: t('主题 id 与内置主题重名，请更换 id 后重试。', 'Theme id conflicts with a built-in theme; choose another id.'),
+        }
+        setFeedback({tone: 'err', text: msgMap[res.reason]})
+      }
+    }
+    reader.readAsText(file)
+  }
+
+  const handleExport = () => {
+    const json = exportActivePluginJson()
+    const blob = new Blob([json], {type: 'application/json;charset=utf-8'})
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${activePlugin.id}.theme.json`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    setFeedback({
+      tone: 'ok',
+      text: t('已导出「{name}」模板，修改后可直接导入为自定义主题。', 'Exported "{name}" template; edit and re-import as your own theme.', {
+        name: isEn ? activePlugin.name.en : activePlugin.name.zh,
+      }),
+    })
+  }
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Live compact chat preview reflecting active mode, surface, bubble style & accent */}
+      {/* Live compact chat preview reflecting active plugin, mode, surface, bubble style & accent */}
       <div className="flex flex-col gap-1.5 rounded-[12px] border border-border bg-[var(--cf-bg-canvas)] px-4 py-3">
         <div className="flex justify-start">
-          <div className="relative max-w-[82%] rounded-[18px] rounded-bl-[3px] border border-[var(--cf-bubble-in-border)] bg-[var(--cf-bubble-in-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-in-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
-            <span>{t('这个配色看起来很舒服', 'This palette feels super clean')}</span>
+          <div className="chat-bubble relative max-w-[82%] rounded-[18px] rounded-bl-[3px] border border-[var(--cf-bubble-in-border)] bg-[var(--cf-bubble-in-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-in-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
+            <span>{t('这个主题插件看起来很舒服', 'This theme plugin looks super clean')}</span>
             <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
             <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-in-meta)]">16:12</span>
             <svg aria-hidden="true" viewBox="0 0 11 16" fill="none" className="pointer-events-none absolute -bottom-[1px] -left-[8px] h-[16px] w-[11px]">
@@ -45,8 +112,8 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
           </div>
         </div>
         <div className="flex justify-end">
-          <div className="relative max-w-[82%] rounded-[18px] rounded-br-[3px] border border-[var(--cf-bubble-out-border)] bg-[var(--cf-bubble-out-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-out-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
-            <span>{t('浅色和深色都能单独调了', 'Both light & dark are customizable')}</span>
+          <div className="chat-bubble relative max-w-[82%] rounded-[18px] rounded-br-[3px] border border-[var(--cf-bubble-out-border)] bg-[var(--cf-bubble-out-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-out-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
+            <span>{t('一键切换主题，也支持导入 JSON 主题包', 'Switch plugins or import JSON theme packs')}</span>
             <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
             <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-out-meta)]">16:13</span>
             <svg aria-hidden="true" viewBox="0 0 11 16" fill="none" className="pointer-events-none absolute -bottom-[1px] -right-[8px] h-[16px] w-[11px] -scale-x-100">
@@ -57,6 +124,137 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
         </div>
       </div>
 
+      {/* Theme Plugin Picker + Import / Export */}
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <Palette className="size-3.5" />
+            {t('主题插件', 'Theme Plugins')}
+          </span>
+          <div className="flex items-center gap-1">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={e => {
+                handleImportFile(e.target.files?.[0])
+                e.target.value = ''
+              }}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 rounded-md px-2 text-[11px]"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Upload data-icon="inline-start" className="size-3" />
+              {t('导入 JSON', 'Import')}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 rounded-md px-2 text-[11px]"
+              onClick={handleExport}
+            >
+              <Download data-icon="inline-start" className="size-3" />
+              {t('导出模板', 'Export')}
+            </Button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          {plugins.map(plugin => {
+            const active = plugin.id === pluginId
+            const canvasColor = isDark ? plugin.preview.canvasDark : plugin.preview.canvasLight
+            const bubbleOutColor = isDark
+              ? (plugin.preview.bubbleOutDark || plugin.preview.accent)
+              : (plugin.preview.bubbleOutLight || plugin.preview.accent)
+            return (
+              <div
+                key={plugin.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  setPlugin(plugin.id)
+                  setFeedback(null)
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setPlugin(plugin.id)
+                    setFeedback(null)
+                  }
+                }}
+                className={cn(
+                  'flex cursor-pointer items-center gap-2.5 rounded-[10px] border px-3 py-2 text-left transition-colors',
+                  active
+                    ? 'border-primary/50 bg-primary/10'
+                    : 'border-border bg-background hover:bg-accent',
+                )}
+              >
+                {/* 3-tone mini swatch preview */}
+                <span
+                  aria-hidden="true"
+                  className="relative flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border/80"
+                  style={{background: canvasColor}}
+                >
+                  <span
+                    className="size-3.5 rounded-full ring-2 ring-background/80"
+                    style={{background: bubbleOutColor}}
+                  />
+                  <span
+                    className="absolute right-0.5 bottom-0.5 size-2 rounded-full"
+                    style={{background: plugin.preview.accent}}
+                  />
+                </span>
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="flex items-center gap-1.5">
+                    <span className="truncate text-xs font-medium text-foreground">
+                      {isEn ? plugin.name.en : plugin.name.zh}
+                    </span>
+                    {plugin.source === 'custom' && (
+                      <Badge variant="secondary" className="h-4 px-1 text-[9px]">
+                        {t('自定义', 'Custom')}
+                      </Badge>
+                    )}
+                  </span>
+                  <span className="truncate text-[10.5px] text-muted-foreground">
+                    {isEn ? plugin.description.en : plugin.description.zh}
+                  </span>
+                </span>
+                {plugin.source === 'custom' ? (
+                  <button
+                    type="button"
+                    aria-label={t('删除自定义主题', 'Remove custom theme')}
+                    title={t('删除自定义主题', 'Remove custom theme')}
+                    onClick={e => {
+                      e.stopPropagation()
+                      removeCustomPlugin(plugin.id)
+                      setFeedback(null)
+                    }}
+                    className="rounded p-1 text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                ) : active ? (
+                  <CfCheck className="size-3.5 shrink-0 text-primary" />
+                ) : null}
+              </div>
+            )
+          })}
+        </div>
+
+        {feedback && (
+          <Alert variant={feedback.tone === 'err' ? 'destructive' : 'default'} className="py-2">
+            <AlertDescription className="text-xs">{feedback.text}</AlertDescription>
+          </Alert>
+        )}
+      </div>
+
+      {/* Color Mode */}
       <div className="flex flex-col gap-2">
         <span className="text-xs font-medium text-muted-foreground">{t('外观模式', 'Color Mode')}</span>
         <div className="grid grid-cols-3 gap-2">
@@ -99,110 +297,108 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
         </div>
       </div>
 
-      <div className="flex flex-col gap-2">
-        <span className="text-xs font-medium text-muted-foreground">
-          {isDark ? t('深色画布材质', 'Dark Surface') : t('浅色画布材质', 'Light Surface')}
-        </span>
-        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-          {isDark
-            ? SURFACE_OPTIONS.map(option => {
-                const active = surface === option.id
-                return (
-                  <button
-                    key={option.id}
-                    type="button"
-                    onClick={() => setSurface(option.id)}
-                    className={cn(
-                      'flex items-center gap-2.5 rounded-[8px] border px-3 py-2 text-left transition-colors',
-                      active
-                        ? 'border-primary/45 bg-primary/12'
-                        : 'border-border bg-background hover:bg-accent',
-                    )}
-                  >
-                    <span className={cn('size-5 shrink-0 rounded-full ring-1 ring-border', option.swatchClass)} />
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate text-xs font-medium text-foreground">{isEn ? option.enLabel : option.label}</span>
-                      <span className="truncate text-[11px] text-muted-foreground">{isEn ? option.enHint : option.hint}</span>
+      {/* Surface Materials (declared by active theme plugin) */}
+      {activeSurfaces.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <span className="text-xs font-medium text-muted-foreground">
+            {isDark ? t('深色画布材质', 'Dark Surface') : t('浅色画布材质', 'Light Surface')}
+          </span>
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+            {activeSurfaces.map(option => {
+              const active = activeSurfaceId === option.id
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => (isDark ? setSurface(option.id) : setLightSurface(option.id))}
+                  className={cn(
+                    'flex items-center gap-2.5 rounded-[8px] border px-3 py-2 text-left transition-colors',
+                    active
+                      ? 'border-primary/45 bg-primary/12'
+                      : 'border-border bg-background hover:bg-accent',
+                  )}
+                >
+                  <span
+                    className="size-5 shrink-0 rounded-full ring-1 ring-border"
+                    style={{background: option.swatch}}
+                  />
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-xs font-medium text-foreground">
+                      {isEn ? option.label.en : option.label.zh}
                     </span>
-                    {active && <CfCheck className="size-3.5 shrink-0 text-primary" />}
-                  </button>
-                )
-              })
-            : LIGHT_SURFACE_OPTIONS.map(option => {
-                const active = lightSurface === option.id
-                return (
-                  <button
-                    key={option.id}
-                    type="button"
-                    onClick={() => setLightSurface(option.id)}
-                    className={cn(
-                      'flex items-center gap-2.5 rounded-[8px] border px-3 py-2 text-left transition-colors',
-                      active
-                        ? 'border-primary/45 bg-primary/12'
-                        : 'border-border bg-background hover:bg-accent',
+                    {option.hint && (
+                      <span className="truncate text-[11px] text-muted-foreground">
+                        {isEn ? option.hint.en : option.hint.zh}
+                      </span>
                     )}
-                  >
-                    <span className={cn('size-5 shrink-0 rounded-full ring-1 ring-border', option.swatchClass)} />
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate text-xs font-medium text-foreground">{isEn ? option.enLabel : option.label}</span>
-                      <span className="truncate text-[11px] text-muted-foreground">{isEn ? option.enHint : option.hint}</span>
+                  </span>
+                  {active && <CfCheck className="size-3.5 shrink-0 text-primary" />}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Bubble Styles */}
+      {bubbleStyles.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <span className="text-xs font-medium text-muted-foreground">{t('聊天气泡风格', 'Bubble Style')}</span>
+          <div className={cn('grid gap-2', bubbleStyles.length === 2 ? 'grid-cols-2' : 'grid-cols-3')}>
+            {bubbleStyles.map(option => {
+              const active = bubbleStyle === option.id
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => setBubbleStyle(option.id)}
+                  className={cn(
+                    'flex flex-col items-start gap-0.5 rounded-[8px] border px-2.5 py-2 text-left transition-colors',
+                    active
+                      ? 'border-primary/45 bg-primary/12 text-primary'
+                      : 'border-border bg-background text-foreground hover:bg-accent',
+                  )}
+                >
+                  <span className="text-xs font-medium">{isEn ? option.label.en : option.label.zh}</span>
+                  {option.hint && (
+                    <span className="line-clamp-1 text-[10.5px] text-muted-foreground">
+                      {isEn ? option.hint.en : option.hint.zh}
                     </span>
-                    {active && <CfCheck className="size-3.5 shrink-0 text-primary" />}
-                  </button>
-                )
-              })}
+                  )}
+                </button>
+              )
+            })}
+          </div>
         </div>
-      </div>
+      )}
 
-      <div className="flex flex-col gap-2">
-        <span className="text-xs font-medium text-muted-foreground">{t('聊天气泡风格', 'Bubble Style')}</span>
-        <div className="grid grid-cols-3 gap-2">
-          {BUBBLE_STYLE_OPTIONS.map(option => {
-            const active = bubbleStyle === option.id
-            return (
-              <button
-                key={option.id}
-                type="button"
-                onClick={() => setBubbleStyle(option.id)}
-                className={cn(
-                  'flex flex-col items-start gap-0.5 rounded-[8px] border px-2.5 py-2 text-left transition-colors',
-                  active
-                    ? 'border-primary/45 bg-primary/12 text-primary'
-                    : 'border-border bg-background text-foreground hover:bg-accent',
-                )}
-              >
-                <span className="text-xs font-medium">{isEn ? option.enLabel : option.label}</span>
-                <span className="line-clamp-1 text-[10.5px] text-muted-foreground">{isEn ? option.enHint : option.hint}</span>
-              </button>
-            )
-          })}
+      {/* Accent Colors */}
+      {accents.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <span className="text-xs font-medium text-muted-foreground">{t('强调色', 'Accent Color')}</span>
+          <div className="grid grid-cols-3 gap-2">
+            {accents.map(option => {
+              const active = accent === option.id
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => setAccent(option.id)}
+                  className={cn(
+                    'flex items-center gap-2 rounded-[8px] border px-2.5 py-2 text-xs font-medium transition-colors',
+                    active
+                      ? 'border-primary/45 bg-primary/12 text-primary'
+                      : 'border-border bg-background text-foreground hover:bg-accent',
+                  )}
+                >
+                  <span className="size-3.5 shrink-0 rounded-full" style={{background: option.swatch}} />
+                  <span className="truncate">{isEn ? option.label.en : option.label.zh}</span>
+                </button>
+              )
+            })}
+          </div>
         </div>
-      </div>
-
-      <div className="flex flex-col gap-2">
-        <span className="text-xs font-medium text-muted-foreground">{t('强调色', 'Accent Color')}</span>
-        <div className="grid grid-cols-3 gap-2">
-          {ACCENT_OPTIONS.map(option => {
-            const active = accent === option.id
-            return (
-              <button
-                key={option.id}
-                type="button"
-                onClick={() => setAccent(option.id)}
-                className={cn(
-                  'flex items-center gap-2 rounded-[8px] border px-2.5 py-2 text-xs font-medium transition-colors',
-                  active
-                    ? 'border-primary/45 bg-primary/12 text-primary'
-                    : 'border-border bg-background text-foreground hover:bg-accent',
-                )}
-              >
-                <span className={cn('size-3.5 shrink-0 rounded-full', option.swatchClass)} />
-                <span className="truncate">{isEn ? option.enLabel : option.label}</span>
-              </button>
-            )
-          })}
-        </div>
-      </div>
+      )}
     </div>
   )
 }
@@ -226,18 +422,20 @@ export function ThemePaletteDialog({
           <Button
             variant="ghost"
             size="icon"
-            aria-label={t('材质与调色盘', 'Surface & Palette')}
-            title={t('材质与调色盘', 'Surfaces & Palette')}
+            aria-label={t('主题与调色盘', 'Themes & Palette')}
+            title={t('主题与调色盘', 'Themes & Palette')}
             className="size-10 rounded-[12px] text-muted-foreground hover:bg-muted hover:text-foreground"
           >
             <CfArt className="size-[19px]" />
           </Button>
         </DialogTrigger>
       )}
-      <DialogContent className="max-w-md rounded-[12px] border-border bg-popover shadow-sm">
+      <DialogContent className="wx-scroll max-h-[88dvh] max-w-md overflow-y-auto rounded-[12px] border-border bg-popover shadow-sm">
         <DialogHeader>
-          <DialogTitle>{t('外观与调色盘', 'Appearance & Palette')}</DialogTitle>
-          <DialogDescription className="sr-only">{t('调整外观模式、画布材质、聊天气泡风格与强调色', 'Customize color mode, surface material, bubble style, and accent color')}</DialogDescription>
+          <DialogTitle>{t('主题插件与调色盘', 'Theme Plugins & Palette')}</DialogTitle>
+          <DialogDescription className="sr-only">
+            {t('切换或导入主题插件，并调整外观模式、画布材质、气泡风格与强调色', 'Switch or import theme plugins and customize mode, surface, bubbles, and accent')}
+          </DialogDescription>
         </DialogHeader>
         <ThemePaletteContent themeSystem={themeSystem} />
       </DialogContent>

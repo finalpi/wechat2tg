@@ -73,8 +73,8 @@ export function ChatAppearance({
       {themeSystem && (
         <Card className="rounded-[10px] border-border bg-card shadow-none">
           <CardHeader>
-            <CardTitle>{t('OKLch 主题材质与强调色', 'OKLch Surfaces & Accent')}</CardTitle>
-            <CardDescription>{t('单色相微染色系统，5 套深色材质与 6 套强调色实时生效并持久化。', 'Monochrome tinted system with 5 dark surfaces and 6 accents, applied live.')}</CardDescription>
+            <CardTitle>{t('主题插件与调色盘', 'Theme Plugins & Palette')}</CardTitle>
+            <CardDescription>{t('支持内置与自定义 JSON 主题插件，实时切换外观、画布材质、气泡风格与强调色。', 'Switch built-in or custom JSON theme plugins with live surfaces, bubbles, and accents.')}</CardDescription>
           </CardHeader>
           <CardContent>
             <ThemePaletteContent themeSystem={themeSystem} />

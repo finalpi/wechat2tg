@@ -1,79 +1,47 @@
-import {useCallback, useEffect, useRef, useState} from 'react'
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react'
 import {
   runThemeTransition,
   type ResolvedTheme,
   type ThemePreference,
   type ThemeTransitionTrigger,
 } from './theme-transition'
+import {
+  DEFAULT_THEME_PLUGIN_ID,
+  applyThemeStyleTag,
+  compileThemeCss,
+  getBuiltinThemes,
+  loadCustomThemes,
+  resolvePluginVariants,
+  resolveSelectionForPlugin,
+  resolveThemePlugin,
+  saveCustomThemes,
+  serializeThemePlugin,
+  validateThemePlugin,
+  type ThemeAccentVariant,
+  type ThemeBubbleVariant,
+  type ThemePlugin,
+  type ThemeSelection,
+  type ThemeSurfaceVariant,
+} from '@/themes'
 
 export type ThemeMode = ResolvedTheme
-export type {ThemePreference, ThemeTransitionTrigger}
-export type SurfaceMaterial = 'carbon' | 'onyx' | 'slate' | 'midnight' | 'graphite'
-export type LightSurfaceMaterial = 'paper' | 'cream' | 'mist' | 'sage' | 'stone'
-export type BubbleStyle = 'tint' | 'solid' | 'minimal'
-export type AccentPalette = 'emerald' | 'sky' | 'indigo' | 'amber' | 'rose' | 'cyan'
+export type {ThemePreference, ThemeTransitionTrigger, ThemePlugin, ThemeSurfaceVariant, ThemeAccentVariant, ThemeBubbleVariant}
+export type SurfaceMaterial = string
+export type LightSurfaceMaterial = string
+export type BubbleStyle = string
+export type AccentPalette = string
 
 export const THEME_KEY = 'webui-theme'
+export const THEME_PLUGIN_KEY = 'webui-theme-plugin'
+export const THEME_BOOT_CSS_KEY = 'webui-theme-boot-css'
+export const THEME_META_COLOR_KEY = 'webui-theme-meta-color'
+export const THEME_PLUGIN_PREFS_KEY = 'webui-theme-plugin-prefs-v1'
 export const SURFACE_KEY = 'webui-surface'
 export const LIGHT_SURFACE_KEY = 'webui-light-surface'
 export const BUBBLE_STYLE_KEY = 'webui-bubble-style'
 export const ACCENT_KEY = 'webui-accent'
 
-export const LIGHT_SURFACE_OPTIONS: ReadonlyArray<{
-  id: LightSurfaceMaterial
-  label: string
-  enLabel: string
-  hint: string
-  enHint: string
-  swatchClass: string
-}> = [
-  {id: 'paper', label: '纯白 Paper', enLabel: 'Paper', hint: '纯粹亮白画布', enHint: 'Pure crisp white', swatchClass: 'swatch-light-paper'},
-  {id: 'cream', label: '暖纸 Cream', enLabel: 'Cream', hint: '护眼温润米白', enHint: 'Warm editorial paper', swatchClass: 'swatch-light-cream'},
-  {id: 'mist', label: '雾蓝 Mist', enLabel: 'Mist', hint: '清透微冷蓝白', enHint: 'Airy cool mist', swatchClass: 'swatch-light-mist'},
-  {id: 'sage', label: '青瓷 Sage', enLabel: 'Sage', hint: '淡雅柔绿底色', enHint: 'Serene soft celadon', swatchClass: 'swatch-light-sage'},
-  {id: 'stone', label: '浅石 Stone', enLabel: 'Stone', hint: '浅灰高分层', enHint: 'Calm layered stone', swatchClass: 'swatch-light-stone'},
-]
-
-export const SURFACE_OPTIONS: ReadonlyArray<{
-  id: SurfaceMaterial
-  label: string
-  enLabel: string
-  hint: string
-  enHint: string
-  swatchClass: string
-}> = [
-  {id: 'carbon', label: '炭黑 Carbon', enLabel: 'Carbon', hint: '默认微蓝灰', enHint: 'Default cool tint', swatchClass: 'swatch-surface-carbon'},
-  {id: 'onyx', label: '曜石 Onyx', enLabel: 'Onyx', hint: '高对比深黑', enHint: 'High-contrast deep dark', swatchClass: 'swatch-surface-onyx'},
-  {id: 'slate', label: '岩板 Slate', enLabel: 'Slate', hint: '冷静蓝灰', enHint: 'Cool slate gray', swatchClass: 'swatch-surface-slate'},
-  {id: 'midnight', label: '午夜 Midnight', enLabel: 'Midnight', hint: '深邃夜蓝', enHint: 'Deep midnight blue', swatchClass: 'swatch-surface-midnight'},
-  {id: 'graphite', label: '暖石墨 Graphite', enLabel: 'Graphite', hint: '柔和暖调', enHint: 'Soft warm graphite', swatchClass: 'swatch-surface-graphite'},
-]
-
-export const BUBBLE_STYLE_OPTIONS: ReadonlyArray<{
-  id: BubbleStyle
-  label: string
-  enLabel: string
-  hint: string
-  enHint: string
-}> = [
-  {id: 'tint', label: '柔彩', enLabel: 'Soft Tint', hint: '低饱和浅染，清透耐看', enHint: 'Subtle accent wash'},
-  {id: 'solid', label: '鲜明', enLabel: 'Solid', hint: '实色强调，一眼区分', enHint: 'Vivid solid accent'},
-  {id: 'minimal', label: '素雅', enLabel: 'Minimal', hint: '极简中性，安静克制', enHint: 'Quiet monochrome'},
-]
-
-export const ACCENT_OPTIONS: ReadonlyArray<{
-  id: AccentPalette
-  label: string
-  enLabel: string
-  swatchClass: string
-}> = [
-  {id: 'emerald', label: '翡翠绿', enLabel: 'Emerald', swatchClass: 'swatch-accent-emerald'},
-  {id: 'sky', label: '星际蓝', enLabel: 'Sky', swatchClass: 'swatch-accent-sky'},
-  {id: 'indigo', label: '靛紫', enLabel: 'Indigo', swatchClass: 'swatch-accent-indigo'},
-  {id: 'amber', label: '琥珀', enLabel: 'Amber', swatchClass: 'swatch-accent-amber'},
-  {id: 'rose', label: '珊瑚红', enLabel: 'Rose', swatchClass: 'swatch-accent-rose'},
-  {id: 'cyan', label: '青碧', enLabel: 'Cyan', swatchClass: 'swatch-accent-cyan'},
-]
+type PluginPrefsMap = Record<string, Partial<ThemeSelection>>
 
 function readSystemTheme(): ThemeMode {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
@@ -89,43 +57,49 @@ function readInitialPreference(): ThemePreference {
   return 'system'
 }
 
-function readInitialSurface(): SurfaceMaterial {
+function readInitialPluginId(): string {
   try {
-    const saved = localStorage.getItem(SURFACE_KEY) as SurfaceMaterial | null
-    return SURFACE_OPTIONS.some(o => o.id === saved) ? saved! : 'carbon'
+    const saved = localStorage.getItem(THEME_PLUGIN_KEY)
+    if (saved && saved.trim()) return saved.trim()
   } catch {
-    return 'carbon'
+    // Ignore storage errors.
   }
+  return DEFAULT_THEME_PLUGIN_ID
 }
 
-function readInitialLightSurface(): LightSurfaceMaterial {
+function readPluginPrefs(): PluginPrefsMap {
+  const out: PluginPrefsMap = {}
   try {
-    const saved = localStorage.getItem(LIGHT_SURFACE_KEY) as LightSurfaceMaterial | null
-    return LIGHT_SURFACE_OPTIONS.some(o => o.id === saved) ? saved! : 'paper'
+    const raw = localStorage.getItem(THEME_PLUGIN_PREFS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        Object.assign(out, parsed)
+      }
+    }
+    // Preserve legacy standalone keys for the default Campfire plugin.
+    const legacySurface = localStorage.getItem(SURFACE_KEY)
+    const legacyLightSurface = localStorage.getItem(LIGHT_SURFACE_KEY)
+    const legacyBubble = localStorage.getItem(BUBBLE_STYLE_KEY)
+    const legacyAccent = localStorage.getItem(ACCENT_KEY)
+    if (!out[DEFAULT_THEME_PLUGIN_ID]) out[DEFAULT_THEME_PLUGIN_ID] = {}
+    if (legacySurface && !out[DEFAULT_THEME_PLUGIN_ID].surface) out[DEFAULT_THEME_PLUGIN_ID].surface = legacySurface
+    if (legacyLightSurface && !out[DEFAULT_THEME_PLUGIN_ID].lightSurface) {
+      out[DEFAULT_THEME_PLUGIN_ID].lightSurface = legacyLightSurface
+    }
+    if (legacyBubble && !out[DEFAULT_THEME_PLUGIN_ID].bubbleStyle) out[DEFAULT_THEME_PLUGIN_ID].bubbleStyle = legacyBubble
+    if (legacyAccent && !out[DEFAULT_THEME_PLUGIN_ID].accent) out[DEFAULT_THEME_PLUGIN_ID].accent = legacyAccent
   } catch {
-    return 'paper'
+    // Ignore storage errors.
   }
+  return out
 }
 
-function readInitialBubbleStyle(): BubbleStyle {
-  try {
-    const saved = localStorage.getItem(BUBBLE_STYLE_KEY) as BubbleStyle | null
-    return BUBBLE_STYLE_OPTIONS.some(o => o.id === saved) ? saved! : 'tint'
-  } catch {
-    return 'tint'
-  }
-}
-
-function readInitialAccent(): AccentPalette {
-  try {
-    const saved = localStorage.getItem(ACCENT_KEY) as AccentPalette | null
-    return ACCENT_OPTIONS.some(o => o.id === saved) ? saved! : 'emerald'
-  } catch {
-    return 'emerald'
-  }
-}
-
-function applyThemeDom(theme: ThemeMode, preference?: ThemePreference): void {
+function applyThemeDom(
+  theme: ThemeMode,
+  preference?: ThemePreference,
+  metaColor?: {light: string; dark: string},
+): void {
   const root = document.documentElement
   root.classList.toggle('dark', theme === 'dark')
   if (preference) {
@@ -133,13 +107,25 @@ function applyThemeDom(theme: ThemeMode, preference?: ThemePreference): void {
   }
   const meta = document.querySelector('meta[name="theme-color"]')
   if (meta) {
-    meta.setAttribute('content', theme === 'dark' ? '#0f1117' : '#ffffff')
+    const color = theme === 'dark' ? (metaColor?.dark || '#0f1117') : (metaColor?.light || '#ffffff')
+    meta.setAttribute('content', color)
   }
 }
+
+export type ThemeImportResult =
+  | {ok: true; plugin: ThemePlugin; replaced: boolean}
+  | {ok: false; reason: 'invalidJson' | 'invalidId' | 'missingTokens' | 'unsafeCss' | 'builtinConflict'}
 
 export interface ThemeSystem {
   theme: ThemeMode
   preference: ThemePreference
+  pluginId: string
+  activePlugin: ThemePlugin
+  plugins: ThemePlugin[]
+  lightSurfaces: ThemeSurfaceVariant[]
+  darkSurfaces: ThemeSurfaceVariant[]
+  bubbleStyles: ThemeBubbleVariant[]
+  accents: ThemeAccentVariant[]
   surface: SurfaceMaterial
   lightSurface: LightSurfaceMaterial
   bubbleStyle: BubbleStyle
@@ -147,25 +133,40 @@ export interface ThemeSystem {
   setTheme: (next: ThemeMode, trigger?: ThemeTransitionTrigger) => void
   setPreference: (next: ThemePreference, trigger?: ThemeTransitionTrigger) => void
   toggleTheme: (trigger?: ThemeTransitionTrigger) => void
+  setPlugin: (id: string) => void
   setSurface: (next: SurfaceMaterial) => void
   setLightSurface: (next: LightSurfaceMaterial) => void
   setBubbleStyle: (next: BubbleStyle) => void
   setAccent: (next: AccentPalette) => void
+  importPluginJson: (rawJson: string) => ThemeImportResult
+  removeCustomPlugin: (id: string) => void
+  exportActivePluginJson: () => string
 }
 
 export function useThemeSystem(persist = true): ThemeSystem {
+  const builtinThemes = useMemo(() => getBuiltinThemes(), [])
+  const [customThemes, setCustomThemes] = useState<ThemePlugin[]>(() => (persist ? loadCustomThemes() : []))
+  const plugins = useMemo(() => [...builtinThemes, ...customThemes], [builtinThemes, customThemes])
+
   const [preference, setPreferenceState] = useState<ThemePreference>(readInitialPreference)
   const [systemTheme, setSystemTheme] = useState<ThemeMode>(readSystemTheme)
-  const [surface, setSurfaceState] = useState<SurfaceMaterial>(readInitialSurface)
-  const [lightSurface, setLightSurfaceState] = useState<LightSurfaceMaterial>(readInitialLightSurface)
-  const [bubbleStyle, setBubbleStyleState] = useState<BubbleStyle>(readInitialBubbleStyle)
-  const [accent, setAccentState] = useState<AccentPalette>(readInitialAccent)
+  const [pluginId, setPluginIdState] = useState<string>(readInitialPluginId)
+  const [pluginPrefs, setPluginPrefs] = useState<PluginPrefsMap>(readPluginPrefs)
+
+  const activePlugin = useMemo(() => resolveThemePlugin(plugins, pluginId), [plugins, pluginId])
+  const variants = useMemo(() => resolvePluginVariants(activePlugin), [activePlugin])
+  const selection = useMemo(
+    () => resolveSelectionForPlugin(activePlugin, pluginPrefs[activePlugin.id] || {}),
+    [activePlugin, pluginPrefs],
+  )
 
   const theme: ThemeMode = preference === 'system' ? systemTheme : preference
   const themeRef = useRef<ThemeMode>(theme)
   themeRef.current = theme
   const systemThemeRef = useRef<ThemeMode>(systemTheme)
   systemThemeRef.current = systemTheme
+  const metaColorRef = useRef(activePlugin.metaThemeColor)
+  metaColorRef.current = activePlugin.metaThemeColor
 
   useEffect(() => {
     const media = window.matchMedia?.('(prefers-color-scheme: dark)')
@@ -177,60 +178,49 @@ export function useThemeSystem(persist = true): ThemeSystem {
     return () => media.removeEventListener('change', onChange)
   }, [])
 
+  // Apply light/dark class + meta theme-color
   useEffect(() => {
-    applyThemeDom(theme, preference)
+    applyThemeDom(theme, preference, activePlugin.metaThemeColor)
     if (persist) {
       try {
         localStorage.setItem(THEME_KEY, preference)
       } catch {
-        // Ignore quota / privacy mode write errors.
+        // Ignore storage errors.
       }
     }
-  }, [theme, preference, persist])
+  }, [theme, preference, activePlugin.metaThemeColor, persist])
 
+  // Compile and inject active plugin CSS + attributes + zero-FOUC boot cache
   useEffect(() => {
-    document.documentElement.setAttribute('data-surface', surface)
+    const {css, contrastMode} = compileThemeCss(activePlugin, selection)
+    const root = document.documentElement
+    root.setAttribute('data-theme-plugin', activePlugin.id)
+    root.setAttribute('data-surface', selection.surface)
+    root.setAttribute('data-light-surface', selection.lightSurface)
+    root.setAttribute('data-bubble-style', contrastMode)
+    root.setAttribute('data-accent', selection.accent)
+    applyThemeStyleTag(css)
+
     if (persist) {
       try {
-        localStorage.setItem(SURFACE_KEY, surface)
+        localStorage.setItem(THEME_PLUGIN_KEY, activePlugin.id)
+        localStorage.setItem(THEME_BOOT_CSS_KEY, css)
+        localStorage.setItem(
+          THEME_META_COLOR_KEY,
+          JSON.stringify(activePlugin.metaThemeColor || {light: '#ffffff', dark: '#0f1117'}),
+        )
+        localStorage.setItem(THEME_PLUGIN_PREFS_KEY, JSON.stringify(pluginPrefs))
+        if (activePlugin.id === DEFAULT_THEME_PLUGIN_ID) {
+          localStorage.setItem(SURFACE_KEY, selection.surface)
+          localStorage.setItem(LIGHT_SURFACE_KEY, selection.lightSurface)
+          localStorage.setItem(BUBBLE_STYLE_KEY, selection.bubbleStyle)
+          localStorage.setItem(ACCENT_KEY, selection.accent)
+        }
       } catch {
         // Ignore storage errors.
       }
     }
-  }, [surface, persist])
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-light-surface', lightSurface)
-    if (persist) {
-      try {
-        localStorage.setItem(LIGHT_SURFACE_KEY, lightSurface)
-      } catch {
-        // Ignore storage errors.
-      }
-    }
-  }, [lightSurface, persist])
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-bubble-style', bubbleStyle)
-    if (persist) {
-      try {
-        localStorage.setItem(BUBBLE_STYLE_KEY, bubbleStyle)
-      } catch {
-        // Ignore storage errors.
-      }
-    }
-  }, [bubbleStyle, persist])
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-accent', accent)
-    if (persist) {
-      try {
-        localStorage.setItem(ACCENT_KEY, accent)
-      } catch {
-        // Ignore storage errors.
-      }
-    }
-  }, [accent, persist])
+  }, [activePlugin, selection, pluginPrefs, persist])
 
   const setPreference = useCallback((next: ThemePreference, trigger?: ThemeTransitionTrigger) => {
     const resolvedNext: ThemeMode = next === 'system' ? systemThemeRef.current : next
@@ -244,7 +234,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
       nextTheme: resolvedNext,
       trigger,
       animate: trigger !== undefined,
-      applyDom: resolved => applyThemeDom(resolved, next),
+      applyDom: resolved => applyThemeDom(resolved, next, metaColorRef.current),
       commitState: () => setPreferenceState(next),
     })
   }, [])
@@ -264,29 +254,99 @@ export function useThemeSystem(persist = true): ThemeSystem {
       nextTheme: next,
       trigger,
       animate: true,
-      applyDom: resolved => applyThemeDom(resolved, next),
+      applyDom: resolved => applyThemeDom(resolved, next, metaColorRef.current),
       commitState: () => setPreferenceState(next),
     })
   }, [])
 
-  const setSurface = useCallback((next: SurfaceMaterial) => setSurfaceState(next), [])
-  const setLightSurface = useCallback((next: LightSurfaceMaterial) => setLightSurfaceState(next), [])
-  const setBubbleStyle = useCallback((next: BubbleStyle) => setBubbleStyleState(next), [])
-  const setAccent = useCallback((next: AccentPalette) => setAccentState(next), [])
+  const setPlugin = useCallback((id: string) => {
+    setPluginIdState(id)
+  }, [])
+
+  const updateCurrentPluginPref = useCallback(
+    (patch: Partial<ThemeSelection>) => {
+      setPluginPrefs(prev => ({
+        ...prev,
+        [activePlugin.id]: {
+          ...(prev[activePlugin.id] || {}),
+          ...patch,
+        },
+      }))
+    },
+    [activePlugin.id],
+  )
+
+  const setSurface = useCallback((next: SurfaceMaterial) => updateCurrentPluginPref({surface: next}), [updateCurrentPluginPref])
+  const setLightSurface = useCallback((next: LightSurfaceMaterial) => updateCurrentPluginPref({lightSurface: next}), [updateCurrentPluginPref])
+  const setBubbleStyle = useCallback((next: BubbleStyle) => updateCurrentPluginPref({bubbleStyle: next}), [updateCurrentPluginPref])
+  const setAccent = useCallback((next: AccentPalette) => updateCurrentPluginPref({accent: next}), [updateCurrentPluginPref])
+
+  const importPluginJson = useCallback(
+    (rawJson: string): ThemeImportResult => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(rawJson)
+      } catch {
+        return {ok: false, reason: 'invalidJson'}
+      }
+      const checked = validateThemePlugin(parsed)
+      if (!checked.ok) return checked
+      if (builtinThemes.some(t => t.id === checked.plugin.id)) {
+        return {ok: false, reason: 'builtinConflict'}
+      }
+      let replaced = false
+      setCustomThemes(prev => {
+        replaced = prev.some(t => t.id === checked.plugin.id)
+        const next = replaced
+          ? prev.map(t => (t.id === checked.plugin.id ? checked.plugin : t))
+          : [...prev, checked.plugin]
+        if (persist) saveCustomThemes(next)
+        return next
+      })
+      setPluginIdState(checked.plugin.id)
+      return {ok: true, plugin: checked.plugin, replaced}
+    },
+    [builtinThemes, persist],
+  )
+
+  const removeCustomPlugin = useCallback(
+    (id: string) => {
+      setCustomThemes(prev => {
+        const next = prev.filter(t => t.id !== id)
+        if (persist) saveCustomThemes(next)
+        return next
+      })
+      setPluginIdState(curr => (curr === id ? DEFAULT_THEME_PLUGIN_ID : curr))
+    },
+    [persist],
+  )
+
+  const exportActivePluginJson = useCallback(() => serializeThemePlugin(activePlugin), [activePlugin])
 
   return {
     theme,
     preference,
-    surface,
-    lightSurface,
-    bubbleStyle,
-    accent,
+    pluginId: activePlugin.id,
+    activePlugin,
+    plugins,
+    lightSurfaces: variants.lightSurfaces,
+    darkSurfaces: variants.darkSurfaces,
+    bubbleStyles: variants.bubbleStyles,
+    accents: variants.accents,
+    surface: selection.surface,
+    lightSurface: selection.lightSurface,
+    bubbleStyle: selection.bubbleStyle,
+    accent: selection.accent,
     setTheme,
     setPreference,
     toggleTheme,
+    setPlugin,
     setSurface,
     setLightSurface,
     setBubbleStyle,
     setAccent,
+    importPluginJson,
+    removeCustomPlugin,
+    exportActivePluginJson,
   }
 }

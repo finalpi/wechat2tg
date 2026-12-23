@@ -11,25 +11,38 @@
       root.classList.remove('dark');
     }
     root.setAttribute('data-theme-preference', pref);
-    var surfaces = ['carbon', 'onyx', 'slate', 'midnight', 'graphite'];
-    var lightSurfaces = ['paper', 'cream', 'mist', 'sage', 'stone'];
-    var bubbleStyles = ['tint', 'solid', 'minimal'];
-    var accents = ['emerald', 'sky', 'indigo', 'amber', 'rose', 'cyan'];
-    var rawSurface = localStorage.getItem('webui-surface') || '';
-    var rawLightSurface = localStorage.getItem('webui-light-surface') || '';
-    var rawBubbleStyle = localStorage.getItem('webui-bubble-style') || '';
-    var rawAccent = localStorage.getItem('webui-accent') || '';
-    var surface = surfaces.indexOf(rawSurface) >= 0 ? rawSurface : 'carbon';
-    var lightSurface = lightSurfaces.indexOf(rawLightSurface) >= 0 ? rawLightSurface : 'paper';
-    var bubbleStyle = bubbleStyles.indexOf(rawBubbleStyle) >= 0 ? rawBubbleStyle : 'tint';
-    var accent = accents.indexOf(rawAccent) >= 0 ? rawAccent : 'emerald';
-    root.setAttribute('data-surface', surface);
-    root.setAttribute('data-light-surface', lightSurface);
-    root.setAttribute('data-bubble-style', bubbleStyle);
-    root.setAttribute('data-accent', accent);
+
+    var pluginId = (localStorage.getItem('webui-theme-plugin') || 'campfire').trim() || 'campfire';
+    root.setAttribute('data-theme-plugin', pluginId);
+
+    var rawBubbleStyle = localStorage.getItem('webui-bubble-style') || 'tint';
+    root.setAttribute('data-bubble-style', rawBubbleStyle);
+
+    // Inject cached compiled plugin CSS synchronously before first paint (zero FOUC)
+    var bootCss = localStorage.getItem('webui-theme-boot-css');
+    if (bootCss && bootCss.indexOf('</style') === -1) {
+      var styleEl = document.getElementById('wx-theme-plugin-style');
+      if (!styleEl) {
+        styleEl = document.createElement('style');
+        styleEl.id = 'wx-theme-plugin-style';
+        document.head.appendChild(styleEl);
+      }
+      styleEl.textContent = bootCss;
+    }
+
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', dark ? '#0f1117' : '#ffffff');
+      var lightColor = '#ffffff';
+      var darkColor = '#0f1117';
+      try {
+        var metaRaw = localStorage.getItem('webui-theme-meta-color');
+        if (metaRaw) {
+          var parsedMeta = JSON.parse(metaRaw);
+          if (parsedMeta && typeof parsedMeta.light === 'string') lightColor = parsedMeta.light;
+          if (parsedMeta && typeof parsedMeta.dark === 'string') darkColor = parsedMeta.dark;
+        }
+      } catch (e) {}
+      meta.setAttribute('content', dark ? darkColor : lightColor);
     }
   } catch (e) {}
 })();

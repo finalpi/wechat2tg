@@ -1,0 +1,181 @@
+import {defineThemePlugin} from '../types'
+
+export default defineThemePlugin({
+  id: 'wechat',
+  order: 2,
+  version: '1.0.0',
+  author: 'wechat2tg',
+  name: {zh: '微信经典', en: 'WeChat Classic'},
+  description: {
+    zh: '熟悉的微信桌面端灰白画布与经典绿色气泡，方正利落圆角。',
+    en: 'Familiar WeChat Desktop gray canvas, iconic green outgoing bubbles, and crisp corners.',
+  },
+  preview: {
+    canvasLight: '#ededed',
+    canvasDark: '#111111',
+    accent: '#07c160',
+    bubbleInLight: '#ffffff',
+    bubbleOutLight: '#95ec69',
+    bubbleInDark: '#2c2c2c',
+    bubbleOutDark: '#28b561',
+  },
+  metaThemeColor: {
+    light: '#ededed',
+    dark: '#111111',
+  },
+  tokens: {
+    light: {
+      '--radius': '0.375rem',
+      '--cf-bg-canvas': '#ededed',
+      '--cf-bg-rail': '#f7f7f7',
+      '--cf-bg-elevated': '#ffffff',
+      '--cf-message-bg': '#e5e5e5',
+      '--cf-message-bg-hover': '#dcdcdc',
+      '--cf-ink': '#191919',
+      '--cf-ink-foreground': '#ffffff',
+      '--cf-text-primary': '#191919',
+      '--cf-text-muted': '#7f7f7f',
+      '--cf-border': '#e2e2e2',
+      '--cf-border-subtle': '#ececec',
+      '--cf-accent': '#07c160',
+      '--primary-foreground': '#ffffff',
+      '--cf-selection-bg': '#dedede',
+      '--cf-selection-top': '#e2e2e2',
+      '--cf-selection-bottom': '#d8d8d8',
+      '--cf-selection-fg': '#191919',
+      '--cf-bubble-in-bg': '#ffffff',
+      '--cf-bubble-in-bg-hover': '#fafafa',
+      '--cf-bubble-in-border': 'rgb(0 0 0 / 5%)',
+      '--cf-bubble-out-bg': '#95ec69',
+      '--cf-bubble-out-bg-hover': '#89e45b',
+      '--cf-bubble-out-border': 'rgb(7 193 96 / 16%)',
+      '--cf-bubble-out-fg': '#111111',
+      '--cf-bubble-out-meta': '#3c7a26',
+    },
+    dark: {
+      '--radius': '0.375rem',
+      '--cf-bg-canvas': '#111111',
+      '--cf-bg-rail': '#191919',
+      '--cf-bg-elevated': '#232323',
+      '--cf-message-bg': '#2c2c2c',
+      '--cf-message-bg-hover': '#353535',
+      '--cf-ink': '#e5e5e5',
+      '--cf-ink-foreground': '#111111',
+      '--cf-text-primary': '#e5e5e5',
+      '--cf-text-muted': '#888888',
+      '--cf-border': '#2a2a2a',
+      '--cf-border-subtle': '#212121',
+      '--cf-accent': '#07c160',
+      '--primary-foreground': '#ffffff',
+      '--cf-selection-bg': '#2e2e2e',
+      '--cf-selection-top': '#323232',
+      '--cf-selection-bottom': '#2a2a2a',
+      '--cf-selection-fg': '#f2f2f2',
+      '--cf-bubble-in-bg': '#2c2c2c',
+      '--cf-bubble-in-bg-hover': '#333333',
+      '--cf-bubble-in-border': 'rgb(255 255 255 / 5%)',
+      '--cf-bubble-out-bg': '#28b561',
+      '--cf-bubble-out-bg-hover': '#22a557',
+      '--cf-bubble-out-border': 'transparent',
+      '--cf-bubble-out-fg': '#0a1f10',
+      '--cf-bubble-out-meta': '#114424',
+    },
+  },
+  surfaces: {
+    light: [
+      {
+        id: 'wx-gray',
+        label: {zh: '经典灰白', en: 'Classic Gray'},
+        hint: {zh: '微信桌面版标志性底色', en: 'Signature WeChat gray canvas'},
+        swatch: '#ededed',
+        tokens: {
+          '--cf-bg-canvas': '#ededed',
+          '--cf-bg-rail': '#f7f7f7',
+        },
+      },
+      {
+        id: 'wx-pure',
+        label: {zh: '亮白画布', en: 'Bright White'},
+        hint: {zh: '更轻盈的纯白背景', en: 'Cleaner white background'},
+        swatch: '#ffffff',
+        tokens: {
+          '--cf-bg-canvas': '#f7f7f7',
+          '--cf-bg-rail': '#ffffff',
+        },
+      },
+    ],
+    dark: [
+      {
+        id: 'wx-dark',
+        label: {zh: '经典深黑', en: 'Classic Dark'},
+        hint: {zh: '微信深色模式原味配色', en: 'Official WeChat dark mode'},
+        swatch: '#191919',
+        tokens: {
+          '--cf-bg-canvas': '#111111',
+          '--cf-bg-rail': '#191919',
+          '--cf-bg-elevated': '#232323',
+        },
+      },
+    ],
+  },
+  accents: [
+    {
+      id: 'wx-green',
+      label: {zh: '微信绿', en: 'WeChat Green'},
+      swatch: '#07c160',
+      light: {'--cf-accent': '#07c160', '--primary-foreground': '#ffffff'},
+      dark: {'--cf-accent': '#07c160', '--primary-foreground': '#ffffff'},
+    },
+    {
+      id: 'wx-blue',
+      label: {zh: '企微蓝', en: 'Work Blue'},
+      swatch: '#2f7cf6',
+      light: {'--cf-accent': '#2f7cf6', '--primary-foreground': '#ffffff'},
+      dark: {'--cf-accent': '#4c8df6', '--primary-foreground': '#ffffff'},
+    },
+  ],
+  bubbleStyles: [
+    {
+      id: 'wx-classic',
+      label: {zh: '微信绿', en: 'WeChat Green'},
+      hint: {zh: '标志性 #95EC69 气泡', en: 'Iconic #95EC69 bubble'},
+      contrastMode: 'tint',
+      light: {},
+      dark: {},
+    },
+    {
+      id: 'solid',
+      label: {zh: '主题实色', en: 'Solid Accent'},
+      hint: {zh: '使用当前强调色', en: 'Uses active accent color'},
+      contrastMode: 'solid',
+      light: {
+        '--cf-bubble-out-bg': 'var(--cf-accent)',
+        '--cf-bubble-out-bg-hover': 'color-mix(in oklch, var(--cf-accent) 92%, black)',
+        '--cf-bubble-out-border': 'transparent',
+        '--cf-bubble-out-fg': '#ffffff',
+        '--cf-bubble-out-meta': 'rgb(255 255 255 / 78%)',
+      },
+      dark: {
+        '--cf-bubble-out-bg': 'color-mix(in oklch, var(--cf-accent) 78%, black)',
+        '--cf-bubble-out-bg-hover': 'color-mix(in oklch, var(--cf-accent) 86%, black)',
+        '--cf-bubble-out-border': 'transparent',
+        '--cf-bubble-out-fg': '#ffffff',
+        '--cf-bubble-out-meta': 'rgb(255 255 255 / 76%)',
+      },
+    },
+  ],
+  defaults: {
+    lightSurface: 'wx-gray',
+    surface: 'wx-dark',
+    accent: 'wx-green',
+    bubbleStyle: 'wx-classic',
+  },
+  customCss: `
+[data-theme-plugin="wechat"] .chat-bubble {
+  border-radius: 8px !important;
+}
+[data-theme-plugin="wechat"] .wx-chat-row[data-selected="true"] {
+  box-shadow: none;
+}
+`.trim(),
+})
