@@ -26,6 +26,9 @@ export default defineThemePlugin({
   tokens: {
     light: {
       '--radius': '0.375rem',
+      '--cf-bubble-radius': '8px',
+      '--cf-bubble-group-radius': '6px',
+      '--cf-bubble-tail-radius': '3px',
       '--cf-bg-canvas': '#ededed',
       '--cf-bg-rail': '#f7f7f7',
       '--cf-bg-elevated': '#ffffff',
@@ -54,6 +57,9 @@ export default defineThemePlugin({
     },
     dark: {
       '--radius': '0.375rem',
+      '--cf-bubble-radius': '8px',
+      '--cf-bubble-group-radius': '6px',
+      '--cf-bubble-tail-radius': '3px',
       '--cf-bg-canvas': '#111111',
       '--cf-bg-rail': '#191919',
       '--cf-bg-elevated': '#232323',

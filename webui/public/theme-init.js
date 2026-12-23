@@ -15,20 +15,30 @@
     var pluginId = (localStorage.getItem('webui-theme-plugin') || 'campfire').trim() || 'campfire';
     root.setAttribute('data-theme-plugin', pluginId);
 
-    var rawBubbleStyle = localStorage.getItem('webui-bubble-style') || 'tint';
-    root.setAttribute('data-bubble-style', rawBubbleStyle);
+    var contrastMode = localStorage.getItem('webui-bubble-style') || 'tint';
 
-    // Inject cached compiled plugin CSS synchronously before first paint (zero FOUC)
-    var bootCss = localStorage.getItem('webui-theme-boot-css');
-    if (bootCss && bootCss.indexOf('</style') === -1) {
-      var styleEl = document.getElementById('wx-theme-plugin-style');
-      if (!styleEl) {
-        styleEl = document.createElement('style');
-        styleEl.id = 'wx-theme-plugin-style';
-        document.head.appendChild(styleEl);
-      }
-      styleEl.textContent = bootCss;
+    // Apply cached theme CSS variables directly via CSSOM (100% compliant with strict `style-src 'self'` CSP)
+    var bootRaw = localStorage.getItem('webui-theme-boot-tokens');
+    if (bootRaw) {
+      try {
+        var boot = JSON.parse(bootRaw);
+        if (boot && typeof boot === 'object') {
+          if (typeof boot.contrastMode === 'string') contrastMode = boot.contrastMode;
+          var map = dark ? boot.dark : boot.light;
+          if (map && typeof map === 'object') {
+            var keys = Object.keys(map);
+            for (var i = 0; i < keys.length; i++) {
+              var k = keys[i];
+              var v = map[k];
+              if (k.indexOf('--') === 0 && typeof v === 'string') {
+                root.style.setProperty(k, v);
+              }
+            }
+          }
+        }
+      } catch (e) {}
     }
+    root.setAttribute('data-bubble-style', contrastMode);
 
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {

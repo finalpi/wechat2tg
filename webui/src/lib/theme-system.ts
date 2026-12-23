@@ -7,7 +7,8 @@ import {
 } from './theme-transition'
 import {
   DEFAULT_THEME_PLUGIN_ID,
-  applyThemeStyleTag,
+  applyAdoptedCustomCss,
+  applyThemeTokensToRoot,
   compileThemeCss,
   getBuiltinThemes,
   loadCustomThemes,
@@ -22,6 +23,7 @@ import {
   type ThemePlugin,
   type ThemeSelection,
   type ThemeSurfaceVariant,
+  type ThemeTokenMap,
 } from '@/themes'
 
 export type ThemeMode = ResolvedTheme
@@ -33,7 +35,7 @@ export type AccentPalette = string
 
 export const THEME_KEY = 'webui-theme'
 export const THEME_PLUGIN_KEY = 'webui-theme-plugin'
-export const THEME_BOOT_CSS_KEY = 'webui-theme-boot-css'
+export const THEME_BOOT_TOKENS_KEY = 'webui-theme-boot-tokens'
 export const THEME_META_COLOR_KEY = 'webui-theme-meta-color'
 export const THEME_PLUGIN_PREFS_KEY = 'webui-theme-plugin-prefs-v1'
 export const SURFACE_KEY = 'webui-surface'
@@ -99,11 +101,15 @@ function applyThemeDom(
   theme: ThemeMode,
   preference?: ThemePreference,
   metaColor?: {light: string; dark: string},
+  tokensPair?: {light: ThemeTokenMap; dark: ThemeTokenMap},
 ): void {
   const root = document.documentElement
   root.classList.toggle('dark', theme === 'dark')
   if (preference) {
     root.setAttribute('data-theme-preference', preference)
+  }
+  if (tokensPair) {
+    applyThemeTokensToRoot(theme === 'dark' ? tokensPair.dark : tokensPair.light)
   }
   const meta = document.querySelector('meta[name="theme-color"]')
   if (meta) {
@@ -159,6 +165,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
     () => resolveSelectionForPlugin(activePlugin, pluginPrefs[activePlugin.id] || {}),
     [activePlugin, pluginPrefs],
   )
+  const compiled = useMemo(() => compileThemeCss(activePlugin, selection), [activePlugin, selection])
 
   const theme: ThemeMode = preference === 'system' ? systemTheme : preference
   const themeRef = useRef<ThemeMode>(theme)
@@ -167,6 +174,8 @@ export function useThemeSystem(persist = true): ThemeSystem {
   systemThemeRef.current = systemTheme
   const metaColorRef = useRef(activePlugin.metaThemeColor)
   metaColorRef.current = activePlugin.metaThemeColor
+  const tokensPairRef = useRef({light: compiled.lightTokens, dark: compiled.darkTokens})
+  tokensPairRef.current = {light: compiled.lightTokens, dark: compiled.darkTokens}
 
   useEffect(() => {
     const media = window.matchMedia?.('(prefers-color-scheme: dark)')
@@ -178,33 +187,33 @@ export function useThemeSystem(persist = true): ThemeSystem {
     return () => media.removeEventListener('change', onChange)
   }, [])
 
-  // Apply light/dark class + meta theme-color
+  // Apply light/dark class, CSSOM tokens, attributes, optional adoptedStyleSheets, and zero-FOUC boot cache
   useEffect(() => {
-    applyThemeDom(theme, preference, activePlugin.metaThemeColor)
-    if (persist) {
-      try {
-        localStorage.setItem(THEME_KEY, preference)
-      } catch {
-        // Ignore storage errors.
-      }
-    }
-  }, [theme, preference, activePlugin.metaThemeColor, persist])
-
-  // Compile and inject active plugin CSS + attributes + zero-FOUC boot cache
-  useEffect(() => {
-    const {css, contrastMode} = compileThemeCss(activePlugin, selection)
     const root = document.documentElement
     root.setAttribute('data-theme-plugin', activePlugin.id)
     root.setAttribute('data-surface', selection.surface)
     root.setAttribute('data-light-surface', selection.lightSurface)
-    root.setAttribute('data-bubble-style', contrastMode)
+    root.setAttribute('data-bubble-style', compiled.contrastMode)
     root.setAttribute('data-accent', selection.accent)
-    applyThemeStyleTag(css)
+
+    applyThemeDom(theme, preference, activePlugin.metaThemeColor, {
+      light: compiled.lightTokens,
+      dark: compiled.darkTokens,
+    })
+    applyAdoptedCustomCss(compiled.customCss)
 
     if (persist) {
       try {
+        localStorage.setItem(THEME_KEY, preference)
         localStorage.setItem(THEME_PLUGIN_KEY, activePlugin.id)
-        localStorage.setItem(THEME_BOOT_CSS_KEY, css)
+        localStorage.setItem(
+          THEME_BOOT_TOKENS_KEY,
+          JSON.stringify({
+            light: compiled.lightTokens,
+            dark: compiled.darkTokens,
+            contrastMode: compiled.contrastMode,
+          }),
+        )
         localStorage.setItem(
           THEME_META_COLOR_KEY,
           JSON.stringify(activePlugin.metaThemeColor || {light: '#ffffff', dark: '#0f1117'}),
@@ -220,7 +229,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
         // Ignore storage errors.
       }
     }
-  }, [activePlugin, selection, pluginPrefs, persist])
+  }, [theme, preference, activePlugin, selection, compiled, pluginPrefs, persist])
 
   const setPreference = useCallback((next: ThemePreference, trigger?: ThemeTransitionTrigger) => {
     const resolvedNext: ThemeMode = next === 'system' ? systemThemeRef.current : next
@@ -234,7 +243,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
       nextTheme: resolvedNext,
       trigger,
       animate: trigger !== undefined,
-      applyDom: resolved => applyThemeDom(resolved, next, metaColorRef.current),
+      applyDom: resolved => applyThemeDom(resolved, next, metaColorRef.current, tokensPairRef.current),
       commitState: () => setPreferenceState(next),
     })
   }, [])
@@ -254,7 +263,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
       nextTheme: next,
       trigger,
       animate: true,
-      applyDom: resolved => applyThemeDom(resolved, next, metaColorRef.current),
+      applyDom: resolved => applyThemeDom(resolved, next, metaColorRef.current, tokensPairRef.current),
       commitState: () => setPreferenceState(next),
     })
   }, [])

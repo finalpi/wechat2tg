@@ -87,15 +87,19 @@ export function resolveSelectionForPlugin(
   }
 }
 
-/**
- * Compiles the active theme plugin + variant selections into a tiny CSS stylesheet
- * containing both light and dark scopes (so instant theme-mode transitions need zero
- * recompilation). Unlayered selectors cleanly override `@layer base` defaults in index.css.
- */
-export function compileThemeCss(plugin: ThemePlugin, selection: ThemeSelection): {
-  css: string
+export interface CompiledThemeResult {
+  lightTokens: ThemeTokenMap
+  darkTokens: ThemeTokenMap
   contrastMode: 'tint' | 'solid' | 'minimal'
-} {
+  customCss: string
+  css: string
+}
+
+/**
+ * Resolves the active theme plugin + variant selections into clean light/dark
+ * CSS custom property maps, contrast mode, and optional scoped customCss.
+ */
+export function compileThemeCss(plugin: ThemePlugin, selection: ThemeSelection): CompiledThemeResult {
   const {lightSurfaces, darkSurfaces, accents, bubbleStyles} = resolvePluginVariants(plugin)
 
   const lightSurface = lightSurfaces.find(s => s.id === selection.lightSurface)
@@ -103,45 +107,103 @@ export function compileThemeCss(plugin: ThemePlugin, selection: ThemeSelection):
   const accent = accents.find(a => a.id === selection.accent)
   const bubble = bubbleStyles.find(b => b.id === selection.bubbleStyle)
 
-  const lightTokens: ThemeTokenMap = {
+  const lightTokens = sanitizeTokenMap({
     ...plugin.tokens.light,
     ...(lightSurface?.tokens || {}),
     ...(accent?.light || {}),
     ...(bubble?.light || {}),
-  }
+  })
 
-  const darkTokens: ThemeTokenMap = {
+  const darkTokens = sanitizeTokenMap({
     ...plugin.tokens.dark,
     ...(darkSurface?.tokens || {}),
     ...(accent?.dark || {}),
     ...(bubble?.dark || {}),
-  }
+  })
+
+  const customCss = sanitizeCustomCss(plugin.customCss) || ''
 
   const blocks = [
     formatBlock(`:root:not(.dark)[data-theme-plugin="${plugin.id}"]`, lightTokens),
     formatBlock(`:root.dark[data-theme-plugin="${plugin.id}"]`, darkTokens),
   ].filter(Boolean)
-
-  const safeCustom = sanitizeCustomCss(plugin.customCss)
-  if (safeCustom) blocks.push(safeCustom)
+  if (customCss) blocks.push(customCss)
 
   return {
+    lightTokens,
+    darkTokens,
+    contrastMode:
+      bubble?.contrastMode ??
+      (selection.bubbleStyle === 'solid' ? 'solid' : selection.bubbleStyle === 'minimal' ? 'minimal' : 'tint'),
+    customCss,
     css: blocks.join('\n\n'),
-    contrastMode: bubble?.contrastMode ?? (selection.bubbleStyle === 'solid' ? 'solid' : selection.bubbleStyle === 'minimal' ? 'minimal' : 'tint'),
   }
 }
 
-export function applyThemeStyleTag(css: string): void {
+/**
+ * Applies semantic CSS custom properties directly onto `document.documentElement.style`
+ * via CSSOM (`setProperty` / `removeProperty`). Works under strict `style-src 'self'` CSP
+ * without needing `'unsafe-inline'` or `<style>` tags.
+ */
+export function applyThemeTokensToRoot(tokens: ThemeTokenMap): void {
   if (typeof document === 'undefined') return
-  let styleEl = document.getElementById(THEME_STYLE_ELEMENT_ID) as HTMLStyleElement | null
-  if (!styleEl) {
-    styleEl = document.createElement('style')
-    styleEl.id = THEME_STYLE_ELEMENT_ID
-    document.head.appendChild(styleEl)
+  const style = document.documentElement.style
+  const nextKeys = new Set(Object.keys(tokens))
+
+  // Remove any previously applied CSS custom properties that are no longer set by the active theme.
+  const toRemove: string[] = []
+  for (let i = 0; i < style.length; i++) {
+    const prop = style.item(i)
+    if (prop.startsWith('--') && !nextKeys.has(prop)) {
+      toRemove.push(prop)
+    }
   }
-  if (styleEl.textContent !== css) {
-    styleEl.textContent = css
+  for (const prop of toRemove) {
+    style.removeProperty(prop)
   }
+
+  for (const [key, val] of Object.entries(tokens)) {
+    if (!CSS_VAR_KEY_RE.test(key)) continue
+    const clean = sanitizeCssValue(val)
+    if (clean !== null) style.setProperty(key, clean)
+  }
+}
+
+let adoptedPluginSheet: CSSStyleSheet | null = null
+
+/**
+ * Applies optional scoped `customCss` via Constructable Stylesheets (`adoptedStyleSheets`),
+ * which is CSP-safe under `style-src 'self'` in modern browsers.
+ */
+export function applyAdoptedCustomCss(css: string): void {
+  if (typeof document === 'undefined') return
+  // Remove any legacy `<style>` element if present
+  document.getElementById(THEME_STYLE_ELEMENT_ID)?.remove()
+
+  if (typeof CSSStyleSheet === 'undefined' || !('adoptedStyleSheets' in document)) return
+  try {
+    if (!css.trim()) {
+      if (adoptedPluginSheet) {
+        document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== adoptedPluginSheet)
+        adoptedPluginSheet.replaceSync('')
+      }
+      return
+    }
+    if (!adoptedPluginSheet) {
+      adoptedPluginSheet = new CSSStyleSheet()
+    }
+    adoptedPluginSheet.replaceSync(css)
+    if (!document.adoptedStyleSheets.includes(adoptedPluginSheet)) {
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, adoptedPluginSheet]
+    }
+  } catch {
+    // Ignore in environments without full Constructable Stylesheets support.
+  }
+}
+
+/** @deprecated Prefer `applyThemeTokensToRoot` + `applyAdoptedCustomCss` (CSP-safe under `style-src 'self'`). */
+export function applyThemeStyleTag(css: string): void {
+  applyAdoptedCustomCss(css)
 }
 
 function parseLocalized(raw: unknown, fallback: string): LocalizedText {

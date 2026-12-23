@@ -18,12 +18,15 @@ export {
 } from './presets'
 export {
   THEME_STYLE_ELEMENT_ID,
+  applyAdoptedCustomCss,
   applyThemeStyleTag,
+  applyThemeTokensToRoot,
   compileThemeCss,
   resolvePluginVariants,
   resolveSelectionForPlugin,
   serializeThemePlugin,
   validateThemePlugin,
+  type CompiledThemeResult,
   type ThemeValidationResult,
 } from './compiler'
 export {

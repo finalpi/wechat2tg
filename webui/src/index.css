@@ -18,6 +18,9 @@
     --cf-radius-control: 6px;
     --cf-radius-frame: 12px;
     --cf-radius-pill: 999px;
+    --cf-bubble-radius: 18px;
+    --cf-bubble-group-radius: 6px;
+    --cf-bubble-tail-radius: 3px;
 
     /* True ONCE Campfire Semantic Tokens — Light (pure crisp white canvas + warm stone message blocks) */
     --cf-bg-canvas: #ffffff;
@@ -287,35 +290,35 @@
     stroke: var(--cf-bubble-out-border);
   }
 
-  /* Sculptural Telegram/iMessage grouped burst corner radii (18px fluid outer, 6px connector, seamless tail corner) */
+  /* Sculptural Telegram/iMessage grouped burst corner radii (driven by --cf-bubble-*-radius tokens) */
   [data-slot="message"]:not([data-outgoing="true"])[data-group-first="true"][data-group-last="true"] .chat-bubble {
-    border-bottom-left-radius: 3px;
+    border-bottom-left-radius: var(--cf-bubble-tail-radius, 3px);
   }
   [data-slot="message"]:not([data-outgoing="true"])[data-group-first="true"][data-group-last="false"] .chat-bubble {
-    border-bottom-left-radius: 6px;
+    border-bottom-left-radius: var(--cf-bubble-group-radius, 6px);
   }
   [data-slot="message"]:not([data-outgoing="true"])[data-group-first="false"][data-group-last="false"] .chat-bubble {
-    border-top-left-radius: 6px;
-    border-bottom-left-radius: 6px;
+    border-top-left-radius: var(--cf-bubble-group-radius, 6px);
+    border-bottom-left-radius: var(--cf-bubble-group-radius, 6px);
   }
   [data-slot="message"]:not([data-outgoing="true"])[data-group-first="false"][data-group-last="true"] .chat-bubble {
-    border-top-left-radius: 6px;
-    border-bottom-left-radius: 3px;
+    border-top-left-radius: var(--cf-bubble-group-radius, 6px);
+    border-bottom-left-radius: var(--cf-bubble-tail-radius, 3px);
   }
 
   [data-slot="message"][data-outgoing="true"][data-group-first="true"][data-group-last="true"] .chat-bubble {
-    border-bottom-right-radius: 3px;
+    border-bottom-right-radius: var(--cf-bubble-tail-radius, 3px);
   }
   [data-slot="message"][data-outgoing="true"][data-group-first="true"][data-group-last="false"] .chat-bubble {
-    border-bottom-right-radius: 6px;
+    border-bottom-right-radius: var(--cf-bubble-group-radius, 6px);
   }
   [data-slot="message"][data-outgoing="true"][data-group-first="false"][data-group-last="false"] .chat-bubble {
-    border-top-right-radius: 6px;
-    border-bottom-right-radius: 6px;
+    border-top-right-radius: var(--cf-bubble-group-radius, 6px);
+    border-bottom-right-radius: var(--cf-bubble-group-radius, 6px);
   }
   [data-slot="message"][data-outgoing="true"][data-group-first="false"][data-group-last="true"] .chat-bubble {
-    border-top-right-radius: 6px;
-    border-bottom-right-radius: 3px;
+    border-top-right-radius: var(--cf-bubble-group-radius, 6px);
+    border-bottom-right-radius: var(--cf-bubble-tail-radius, 3px);
   }
 
   /* Ensure quotes, code blocks and links remain crisp inside solid-accent outgoing bubbles */

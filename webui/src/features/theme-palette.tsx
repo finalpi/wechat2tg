@@ -101,7 +101,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
       {/* Live compact chat preview reflecting active plugin, mode, surface, bubble style & accent */}
       <div className="flex flex-col gap-1.5 rounded-[12px] border border-border bg-[var(--cf-bg-canvas)] px-4 py-3">
         <div className="flex justify-start">
-          <div className="chat-bubble relative max-w-[82%] rounded-[18px] rounded-bl-[3px] border border-[var(--cf-bubble-in-border)] bg-[var(--cf-bubble-in-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-in-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
+          <div className="chat-bubble relative max-w-[82%] rounded-[var(--cf-bubble-radius,18px)] rounded-bl-[var(--cf-bubble-tail-radius,3px)] border border-[var(--cf-bubble-in-border)] bg-[var(--cf-bubble-in-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-in-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
             <span>{t('这个主题插件看起来很舒服', 'This theme plugin looks super clean')}</span>
             <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
             <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-in-meta)]">16:12</span>
@@ -112,7 +112,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
           </div>
         </div>
         <div className="flex justify-end">
-          <div className="chat-bubble relative max-w-[82%] rounded-[18px] rounded-br-[3px] border border-[var(--cf-bubble-out-border)] bg-[var(--cf-bubble-out-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-out-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
+          <div className="chat-bubble relative max-w-[82%] rounded-[var(--cf-bubble-radius,18px)] rounded-br-[var(--cf-bubble-tail-radius,3px)] border border-[var(--cf-bubble-out-border)] bg-[var(--cf-bubble-out-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-out-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
             <span>{t('一键切换主题，也支持导入 JSON 主题包', 'Switch plugins or import JSON theme packs')}</span>
             <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
             <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-out-meta)]">16:13</span>
