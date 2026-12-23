@@ -63,15 +63,37 @@ pub(crate) async fn handle_v6_contacts(
             }
         }
     };
-    if let Ok(bindings) = state.store.list_bindings().await {
+    let (
+        bindings_res,
+        contacts_res,
+        rooms_res,
+        kv_res,
+        convs_res,
+        unsynced_res,
+        settings_res,
+    ) = tokio::join!(
+        state.store.list_bindings(),
+        state.store.list_contacts(None, 10000),
+        state.store.list_rooms(None, 10000),
+        state.store.list_kv_prefix("active-topic:"),
+        state.store.list_inbox_conversations(None, 10000),
+        state.store.get_unsynced_counts(),
+        state.store.list_app_settings(),
+    );
+
+    let mut binding_avatars: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(bindings) = bindings_res {
         for b in bindings {
+            if !b.avatar_hash.trim().is_empty() {
+                binding_avatars.insert(b.wxid.clone());
+            }
             if !b.title.trim().is_empty() {
                 push_alias(&b.wxid, &b.title);
                 name_map.insert(b.wxid, (b.title.clone(), b.title));
             }
         }
     }
-    if let Ok(contacts) = state.store.list_contacts(None, 10000).await {
+    if let Ok(contacts) = contacts_res {
         for c in contacts {
             verify_flag_map.insert(c.wxid.clone(), c.verify_flag);
             if !c.avatar_url.trim().is_empty() {
@@ -87,7 +109,7 @@ pub(crate) async fn handle_v6_contacts(
             );
         }
     }
-    if let Ok(rooms) = state.store.list_rooms(None, 10000).await {
+    if let Ok(rooms) = rooms_res {
         for r in rooms {
             if !r.avatar_url.trim().is_empty() {
                 avatar_set.insert(r.chatroom_id.clone());
@@ -101,10 +123,7 @@ pub(crate) async fn handle_v6_contacts(
             );
         }
     }
-    let official_hints: std::collections::HashSet<String> = state
-        .store
-        .list_kv_prefix("active-topic:")
-        .await
+    let official_hints: std::collections::HashSet<String> = kv_res
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(k, v)| {
@@ -114,11 +133,7 @@ pub(crate) async fn handle_v6_contacts(
         })
         .collect();
 
-    let mut convs = state
-        .store
-        .list_inbox_conversations(None, 10000)
-        .await
-        .unwrap_or_default();
+    let mut convs = convs_res.unwrap_or_default();
 
     let mut cached = Vec::new();
     if kind_filter != "recent" {
@@ -146,17 +161,8 @@ pub(crate) async fn handle_v6_contacts(
         });
     }
     convs.extend(cached);
-    let unsynced: HashMap<_, _> = state
-        .store
-        .get_unsynced_counts()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    let service_types: HashMap<String, i32> = state
-        .store
-        .list_app_settings()
-        .await
+    let unsynced: HashMap<_, _> = unsynced_res.unwrap_or_default().into_iter().collect();
+    let service_types: HashMap<String, i32> = settings_res
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(k, v)| {
@@ -166,15 +172,6 @@ pub(crate) async fn handle_v6_contacts(
         })
         .collect();
     let cached_avatar_urls = state.avatar_urls.read().await;
-    let binding_avatars: std::collections::HashSet<String> = state
-        .store
-        .list_bindings()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|b| !b.avatar_hash.trim().is_empty())
-        .map(|b| b.wxid)
-        .collect();
     let mut all: Vec<Value> = Vec::with_capacity(convs.len());
     // Initialize all 6 category keys to 0 and track pre-kind `total` (matching `v6:contact-directory.ts:48,62`).
     let mut counts: HashMap<&'static str, usize> = HashMap::from([
@@ -468,13 +465,20 @@ pub(super) async fn handle_avatar(
     {
         return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
-    // 1. In-memory image byte cache
-    if let Some((bytes, ct)) = state.avatar_bytes.read().await.get(&q.wx_id).cloned() {
+    let avatar_resp = |bytes: Vec<u8>, ct: &str| -> Response {
         let mut resp = bytes.into_response();
-        if let Ok(hv) = HeaderValue::from_str(&ct) {
+        if let Ok(hv) = HeaderValue::from_str(ct) {
             resp.headers_mut().insert(header::CONTENT_TYPE, hv);
         }
-        return resp;
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=86400"),
+        );
+        resp
+    };
+    // 1. In-memory image byte cache
+    if let Some((bytes, ct)) = state.avatar_bytes.read().await.get(&q.wx_id).cloned() {
+        return avatar_resp(bytes, &ct);
     }
     // 2. Local disk cache (compatible with v6 storage/webui-avatars)
     let safe_id: String = q
@@ -488,22 +492,22 @@ pub(super) async fn handle_avatar(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("storage"));
     let cache_dir = storage_root.join("webui-avatars");
-    for ext in ["jpg", "png", "webp"] {
+    for ext in ["png", "jpg", "webp"] {
         let p = cache_dir.join(format!("{safe_id}.{ext}"));
-        if let Ok(bytes) = tokio::fs::read(&p).await {
+        if let Ok(bytes) = tokio::fs::read(&p).await
+            && !bytes.is_empty()
+        {
             let mime = match ext {
                 "png" => "image/png",
                 "webp" => "image/webp",
                 _ => "image/jpeg",
             };
-            let mut resp = bytes.into_response();
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            return resp;
+            return avatar_resp(bytes, mime);
         }
     }
     // 3. Resolve avatar URL from memory cache -> contacts -> rooms -> wx2tg-server
     let mut url = state.avatar_urls.read().await.get(&q.wx_id).cloned();
+    let mut is_self_avatar = false;
     if url.is_none() {
         url = state
             .store
@@ -527,6 +531,7 @@ pub(super) async fn handle_avatar(
     if url.is_none()
         && let Ok(Some(session)) = state.store.get_session().await
     {
+        is_self_avatar = !session.wxid.is_empty() && session.wxid == q.wx_id;
         if let Some(room_id) = q.room_id.as_deref().filter(|s| s.ends_with("@chatroom"))
             && let Ok((_, avatars)) = state
                 .wx
@@ -535,6 +540,15 @@ pub(super) async fn handle_avatar(
         {
             url = avatars.get(&q.wx_id).cloned();
             state.cache_avatar_urls(avatars).await;
+        }
+        if url.is_none()
+            && is_self_avatar
+            && let Ok(Some(self_url)) = state.wx.get_self_avatar_url(&session.wxid).await
+        {
+            url = Some(self_url.clone());
+            state
+                .cache_avatar_url(q.wx_id.clone(), self_url)
+                .await;
         }
         if url.is_none()
             && let Ok((contacts, rooms)) = state
@@ -563,13 +577,14 @@ pub(super) async fn handle_avatar(
     if let Some(u) = url {
         let url_hash = format!("{:x}", Sha256::digest(u.as_bytes()));
         let hashed_path = cache_dir.join(format!("{url_hash}.png"));
+        let direct_path = cache_dir.join(format!("{safe_id}.png"));
         if let Ok(bytes) = tokio::fs::read(&hashed_path).await
             && !bytes.is_empty()
         {
-            let mut resp = bytes.into_response();
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-            return resp;
+            if is_self_avatar && !safe_id.is_empty() {
+                let _ = tokio::fs::write(&direct_path, &bytes).await;
+            }
+            return avatar_resp(bytes, "image/png");
         }
         if let Ok((bytes, ct)) = fetch_allowed_image_bytes(&u, false).await
             && !bytes.is_empty()
@@ -583,6 +598,9 @@ pub(super) async fn handle_avatar(
                 Ok(Ok(png)) if !png.is_empty() => {
                     let _ = tokio::fs::create_dir_all(&cache_dir).await;
                     let _ = tokio::fs::write(&hashed_path, &png).await;
+                    if is_self_avatar && !safe_id.is_empty() {
+                        let _ = tokio::fs::write(&direct_path, &png).await;
+                    }
                     (png, "image/png")
                 }
                 _ => (bytes, ct),
@@ -596,10 +614,7 @@ pub(super) async fn handle_avatar(
                 }
                 cache.insert(q.wx_id.clone(), (final_bytes.clone(), final_ct.to_string()));
             }
-            let mut resp = final_bytes.into_response();
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(final_ct));
-            return resp;
+            return avatar_resp(final_bytes, final_ct);
         }
     }
     (

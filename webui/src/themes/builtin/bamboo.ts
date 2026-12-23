@@ -1,17 +1,19 @@
 import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
-  id: 'wechat',
+  id: 'bamboo',
   order: 5,
   version: '1.0.0',
-  author: 'wechat2tg',
-  name: {zh: '微信经典', en: 'WeChat Classic'},
+  author: 'builtin',
+  name: {zh: '竹韵桌面', en: 'Bamboo Desk'},
   description: {
-    zh: '微信桌面端深色侧轨、方正圆角头像、经典绿气泡与贴底输入栏。',
-    en: 'Classic WeChat Desktop dark icon rail, squircle avatars, iconic green bubbles, and docked composer.',
+    zh: '深墨侧轨、方正圆角头像、紧致联系人列表、竹绿方角气泡与贴底输入区。',
+    en: 'Charcoal icon rail, squircle avatars, compact contacts, crisp square green bubbles, and docked composer.',
   },
   layout: {
     navigation: 'rail',
+    sidebarPosition: 'left',
+    frameStyle: 'edge',
     railStyle: 'tinted',
     headerStyle: 'bar',
     timelineWidth: 'full',
@@ -21,6 +23,11 @@ export default defineThemePlugin({
     avatarShape: 'rounded',
     chrome: 'flat',
     unreadStyle: 'pill',
+    contactItemStyle: 'compact',
+    contactFilterStyle: 'tabs',
+    messageLayout: 'split',
+    avatarVisibility: 'both',
+    timestampStyle: 'hover',
   },
   preview: {
     canvasLight: '#ededed',
@@ -38,9 +45,9 @@ export default defineThemePlugin({
   tokens: {
     light: {
       '--radius': '0.375rem',
-      '--cf-bubble-radius': '8px',
-      '--cf-bubble-group-radius': '6px',
-      '--cf-bubble-tail-radius': '3px',
+      '--cf-bubble-radius': '7px',
+      '--cf-bubble-group-radius': '5px',
+      '--cf-bubble-tail-radius': '5px',
       '--cf-bg-canvas': '#ededed',
       '--cf-bg-rail': '#f7f7f7',
       '--cf-bg-elevated': '#ffffff',
@@ -74,9 +81,9 @@ export default defineThemePlugin({
     },
     dark: {
       '--radius': '0.375rem',
-      '--cf-bubble-radius': '8px',
-      '--cf-bubble-group-radius': '6px',
-      '--cf-bubble-tail-radius': '3px',
+      '--cf-bubble-radius': '7px',
+      '--cf-bubble-group-radius': '5px',
+      '--cf-bubble-tail-radius': '5px',
       '--cf-bg-canvas': '#111111',
       '--cf-bg-rail': '#191919',
       '--cf-bg-elevated': '#232323',
@@ -112,9 +119,9 @@ export default defineThemePlugin({
   surfaces: {
     light: [
       {
-        id: 'wx-gray',
+        id: 'desk-gray',
         label: {zh: '经典灰白', en: 'Classic Gray'},
-        hint: {zh: '微信桌面版标志性底色', en: 'Signature WeChat gray canvas'},
+        hint: {zh: '沉稳柔和的浅灰画布', en: 'Calm neutral gray canvas'},
         swatch: '#ededed',
         tokens: {
           '--cf-bg-canvas': '#ededed',
@@ -122,9 +129,9 @@ export default defineThemePlugin({
         },
       },
       {
-        id: 'wx-pure',
+        id: 'desk-pure',
         label: {zh: '亮白画布', en: 'Bright White'},
-        hint: {zh: '更轻盈的纯白背景', en: 'Cleaner white background'},
+        hint: {zh: '更轻盈的亮白背景', en: 'Cleaner white background'},
         swatch: '#ffffff',
         tokens: {
           '--cf-bg-canvas': '#f7f7f7',
@@ -134,9 +141,9 @@ export default defineThemePlugin({
     ],
     dark: [
       {
-        id: 'wx-dark',
-        label: {zh: '经典深黑', en: 'Classic Dark'},
-        hint: {zh: '微信深色模式原味配色', en: 'Official WeChat dark mode'},
+        id: 'desk-dark',
+        label: {zh: '炭墨深黑', en: 'Charcoal Dark'},
+        hint: {zh: '高对比暗黑桌面色调', en: 'Deep charcoal dark mode'},
         swatch: '#191919',
         tokens: {
           '--cf-bg-canvas': '#111111',
@@ -148,15 +155,15 @@ export default defineThemePlugin({
   },
   accents: [
     {
-      id: 'wx-green',
-      label: {zh: '微信绿', en: 'WeChat Green'},
+      id: 'bamboo-green',
+      label: {zh: '翠竹绿', en: 'Bamboo Green'},
       swatch: '#07c160',
       light: {'--cf-accent': '#07c160', '--primary-foreground': '#ffffff'},
       dark: {'--cf-accent': '#07c160', '--primary-foreground': '#ffffff'},
     },
     {
-      id: 'wx-blue',
-      label: {zh: '企微蓝', en: 'Work Blue'},
+      id: 'slate-blue',
+      label: {zh: '商务蓝', en: 'Business Blue'},
       swatch: '#2f7cf6',
       light: {'--cf-accent': '#2f7cf6', '--primary-foreground': '#ffffff'},
       dark: {'--cf-accent': '#4c8df6', '--primary-foreground': '#ffffff'},
@@ -164,9 +171,9 @@ export default defineThemePlugin({
   ],
   bubbleStyles: [
     {
-      id: 'wx-classic',
-      label: {zh: '微信绿', en: 'WeChat Green'},
-      hint: {zh: '标志性 #95EC69 气泡', en: 'Iconic #95EC69 bubble'},
+      id: 'bamboo-classic',
+      label: {zh: '翠绿气泡', en: 'Bamboo Green'},
+      hint: {zh: '明亮清爽的浅绿气泡', en: 'Crisp light-green outgoing bubble'},
       contrastMode: 'tint',
       light: {},
       dark: {},
@@ -193,16 +200,13 @@ export default defineThemePlugin({
     },
   ],
   defaults: {
-    lightSurface: 'wx-gray',
-    surface: 'wx-dark',
-    accent: 'wx-green',
-    bubbleStyle: 'wx-classic',
+    lightSurface: 'desk-gray',
+    surface: 'desk-dark',
+    accent: 'bamboo-green',
+    bubbleStyle: 'bamboo-classic',
   },
   customCss: `
-[data-theme-plugin="wechat"] .chat-bubble {
-  border-radius: 8px !important;
-}
-[data-theme-plugin="wechat"] .wx-chat-row[data-selected="true"] {
+[data-theme-plugin="bamboo"] .wx-chat-row[data-selected="true"] {
   box-shadow: none;
 }
 `.trim(),

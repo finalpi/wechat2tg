@@ -12,12 +12,12 @@
     }
     root.setAttribute('data-theme-preference', pref);
 
-    var pluginId = (localStorage.getItem('webui-theme-plugin') || 'campfire').trim() || 'campfire';
+    var pluginId = (localStorage.getItem('webui-theme-plugin') || 'classic').trim() || 'classic';
     root.setAttribute('data-theme-plugin', pluginId);
 
     var contrastMode = localStorage.getItem('webui-bubble-style') || 'tint';
 
-    // Apply cached theme CSS variables directly via CSSOM (100% compliant with strict `style-src 'self'` CSP)
+    // Apply cached theme tokens & layout attributes via CSSOM (100% compliant with strict `style-src 'self'` CSP)
     var bootRaw = localStorage.getItem('webui-theme-boot-tokens');
     if (bootRaw) {
       try {
@@ -27,6 +27,8 @@
           if (boot.layout && typeof boot.layout === 'object') {
             var layoutMap = {
               navigation: 'data-layout-nav',
+              sidebarPosition: 'data-layout-sidebar-pos',
+              frameStyle: 'data-layout-frame',
               railStyle: 'data-layout-rail',
               headerStyle: 'data-layout-header',
               timelineWidth: 'data-layout-timeline',
@@ -35,7 +37,12 @@
               composerStyle: 'data-layout-composer',
               avatarShape: 'data-layout-avatar',
               chrome: 'data-layout-chrome',
-              unreadStyle: 'data-layout-unread'
+              unreadStyle: 'data-layout-unread',
+              contactItemStyle: 'data-layout-contact-item',
+              contactFilterStyle: 'data-layout-contact-filter',
+              messageLayout: 'data-layout-message',
+              avatarVisibility: 'data-layout-avatar-vis',
+              timestampStyle: 'data-layout-timestamp'
             };
             var lKeys = Object.keys(layoutMap);
             for (var j = 0; j < lKeys.length; j++) {

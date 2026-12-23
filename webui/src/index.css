@@ -3,8 +3,8 @@
 @tailwind utilities;
 
 /* ============================================================================
- * Campfire-Inspired Quiet Web Chat Design System (DESIGN_SPEC.md)
- * Low-chrome, high-legibility, utilitarian warmth. Semantic tokens only.
+ * Quiet Web Chat Design System
+ * Low-chrome, high-legibility semantic tokens and pluggable layout primitives.
  * ============================================================================ */
 
 @layer base {
@@ -329,12 +329,145 @@
     background-image: var(--cf-bubble-out-gradient-hover, var(--cf-bubble-out-gradient, none));
   }
 
-  /* ============================================================================
-   * Pluggable Theme Layout System (`data-layout-*` attributes on <html>)
+  /* Pluggable Theme Layout System (`data-layout-*` attributes on <html>)
    * 100% CSP-safe (no inline <style>); driven by ThemePlugin.layout + user mix-and-match.
    * ============================================================================ */
   .wx-chat-header-bar {
     background: var(--cf-header-bg, var(--cf-bg-elevated));
+  }
+
+  /* Frame style: edge (default) | floating (independent rounded panels with breathing room) */
+  @media (min-width: 768px) {
+    [data-layout-frame="floating"] .wx-stage-root {
+      background: var(--cf-ambient-bg, color-mix(in oklch, var(--cf-bg-canvas) 92%, var(--cf-ink) 6%));
+    }
+    [data-layout-frame="floating"] .wx-workspace-body {
+      padding: 10px;
+      gap: 10px;
+    }
+    [data-layout-frame="floating"] .wx-top-nav {
+      margin: 10px 10px 0;
+      border-radius: 14px;
+      border: 1px solid var(--cf-border);
+      box-shadow: 0 4px 16px rgb(0 0 0 / 4%);
+    }
+    [data-layout-frame="floating"] .wx-nav-rail {
+      border-radius: 16px;
+      border: 1px solid var(--cf-border);
+      box-shadow: 0 4px 20px rgb(0 0 0 / 5%);
+    }
+    [data-layout-frame="floating"] .wx-sidebar,
+    [data-layout-frame="floating"] .wx-chat-stage {
+      border-radius: 16px;
+      border: 1px solid var(--cf-border);
+      box-shadow: 0 4px 20px rgb(0 0 0 / 5%);
+      overflow: hidden;
+    }
+    [data-layout-frame="floating"] .wx-pane-container {
+      gap: 10px;
+    }
+    [data-layout-frame="floating"] .wx-resize-handle {
+      width: 6px;
+      margin-inline: -8px;
+      z-index: 5;
+    }
+
+    /* Sidebar positioning: left (default) | right (mirrored workspace) */
+    [data-layout-sidebar-pos="right"] .wx-pane-container {
+      flex-direction: row-reverse;
+    }
+    [data-layout-sidebar-pos="right"]:not([data-layout-frame="floating"]) .wx-sidebar {
+      border-right-width: 0;
+      border-left-width: 1px;
+    }
+  }
+
+  /* Contact item presentation: card (default) | compact (single-line + accent rail) | minimal (ultra-clean) */
+  [data-layout-contact-item="compact"] .wx-chat-row {
+    position: relative;
+    gap: 0.625rem;
+    border-radius: 8px;
+    padding-inline: 0.5rem;
+  }
+  [data-layout-contact-item="compact"] .wx-chat-row[data-selected="true"]::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 9px;
+    bottom: 9px;
+    width: 3px;
+    border-radius: 999px;
+    background: var(--cf-accent);
+  }
+  [data-layout-contact-item="compact"] .wx-chat-row [data-slot="wx-avatar"] {
+    width: 40px;
+    height: 40px;
+    font-size: 0.85rem;
+  }
+  [data-layout-contact-item="compact"] .wx-chat-row-body {
+    min-height: 54px;
+    padding-block: 0.35rem;
+  }
+  [data-layout-contact-item="compact"] .wx-chat-row-tag {
+    display: none;
+  }
+
+  [data-layout-contact-item="minimal"] .wx-chat-row {
+    gap: 0.625rem;
+    border-radius: 8px;
+    padding-inline: 0.5rem;
+  }
+  [data-layout-contact-item="minimal"] .wx-chat-row [data-slot="wx-avatar"] {
+    width: 34px;
+    height: 34px;
+    font-size: 0.78rem;
+  }
+  [data-layout-contact-item="minimal"] .wx-chat-row-body {
+    min-height: 44px;
+    padding-block: 0.25rem;
+    border-bottom-color: transparent;
+  }
+  [data-layout-contact-item="minimal"] .wx-chat-row-tag,
+  [data-layout-contact-item="minimal"] .wx-chat-row-sender-line {
+    display: none;
+  }
+  [data-layout-contact-item="minimal"] .wx-chat-row-preview {
+    font-size: 12px;
+    display: -webkit-box;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  /* Chat message stream alignment: split (default) | stream (unified left-aligned feed) */
+  [data-layout-message="stream"] .chat-message-group[data-outgoing="true"] {
+    flex-direction: row;
+  }
+  [data-layout-message="stream"] [data-slot="message"][data-outgoing="true"] {
+    flex-direction: row;
+  }
+  [data-layout-message="stream"] [data-slot="message"][data-outgoing="true"] [data-slot="message-content"] {
+    align-items: flex-start;
+  }
+  [data-layout-message="stream"] [data-slot="message"][data-outgoing="true"] [data-slot="message-content"] > [data-slot] {
+    align-self: flex-start;
+  }
+  [data-layout-message="stream"] [data-slot="message"][data-outgoing="true"] .wx-msg-col {
+    align-items: flex-start;
+  }
+  [data-layout-message="stream"] [data-slot="message"][data-outgoing="true"] .wx-msg-row {
+    flex-direction: row;
+  }
+  [data-layout-message="stream"] [data-slot="message"][data-outgoing="true"] .wx-bubble-tail {
+    display: none;
+  }
+
+  /* Avatar visibility in timeline: both (default) | incoming (hide self) | none */
+  [data-layout-avatar-vis="incoming"] .chat-message-group[data-outgoing="true"] .chat-avatar-rail {
+    display: none;
+  }
+  [data-layout-avatar-vis="none"] .chat-avatar-rail {
+    display: none;
   }
 
   /* Bubble shape variants: tail (default) | rounded (tailless pill) | sharp (desktop square) */
@@ -375,8 +508,8 @@
     font-size: 0.875rem;
   }
   [data-layout-density="compact"] .wx-chat-row-body {
-    min-height: 58px;
-    padding-block: 0.375rem;
+    min-height: 56px;
+    padding-block: 0.35rem;
   }
   [data-layout-density="compact"] .wx-chat-timeline {
     gap: 0.75rem;
@@ -400,7 +533,7 @@
     font-size: 15px;
   }
 
-  /* High-contrast tinted desktop icon rail (WeChat dark rail / HuLa teal rail) */
+  /* High-contrast tinted desktop icon rail */
   [data-layout-rail="tinted"] .wx-nav-rail {
     background: var(--cf-rail-bg, var(--cf-ink));
     border-right-color: color-mix(in oklch, var(--cf-rail-fg, #ffffff) 12%, transparent);
@@ -419,7 +552,7 @@
     border-color: transparent;
   }
 
-  /* Docked full-width bottom composer bar (Workbench / WeChat desktop style) */
+  /* Composer styles: floating (default) | docked (flush bottom bar) | card (elevated detached box) */
   [data-layout-composer="docked"] .wx-composer-shell {
     border-top: 1px solid var(--cf-border);
     background: var(--cf-header-bg, var(--cf-bg-elevated));
@@ -430,8 +563,22 @@
     border-radius: 10px;
     border-color: var(--cf-border);
   }
+  [data-layout-composer="card"] .wx-composer-shell {
+    padding-top: 0.5rem;
+    padding-bottom: max(0.85rem, env(safe-area-inset-bottom));
+  }
+  [data-layout-composer="card"] .wx-composer-capsule {
+    border-radius: 14px;
+    border-color: var(--cf-border);
+    background: var(--cf-bg-elevated);
+    box-shadow: 0 3px 14px rgb(0 0 0 / 6%);
+    padding-block: 6px;
+  }
+  .dark [data-layout-composer="card"] .wx-composer-capsule {
+    box-shadow: 0 3px 16px rgb(0 0 0 / 28%);
+  }
 
-  /* Translucent frosted glass chrome + ambient backdrop (Apple / Frosted Desktop) */
+  /* Translucent frosted glass chrome + ambient backdrop */
   [data-layout-chrome="frosted"] .wx-stage-root {
     background: var(--cf-ambient-bg, var(--background));
   }
@@ -440,7 +587,8 @@
     backdrop-filter: blur(18px) saturate(145%);
     -webkit-backdrop-filter: blur(18px) saturate(145%);
   }
-  [data-layout-chrome="frosted"] .wx-sidebar {
+  [data-layout-chrome="frosted"] .wx-sidebar,
+  [data-layout-chrome="frosted"] .wx-top-nav {
     background: var(--cf-bg-rail);
     backdrop-filter: blur(22px) saturate(155%);
     -webkit-backdrop-filter: blur(22px) saturate(155%);

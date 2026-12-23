@@ -944,9 +944,23 @@ fn inbox_to_chat_message_with_ctx_lang(
         }
         body.clear();
     }
+    let effective_sender_id = m
+        .sender_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if m.direction == "outgoing" {
+                ctx.self_wxid.map(str::trim).filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        });
     let sender_name = clean_name(m.sender_name.as_deref());
-    let sender_display = sender_name.clone().or_else(|| m.sender_id.clone());
-    let sender_has_avatar = m.sender_id.as_deref().is_some_and(|sid| match ctx.known_avatars {
+    let sender_display = sender_name
+        .clone()
+        .or_else(|| effective_sender_id.map(str::to_string));
+    let sender_has_avatar = effective_sender_id.is_some_and(|sid| match ctx.known_avatars {
         Some(set) => set.contains(sid),
         None => true,
     });
@@ -1035,7 +1049,7 @@ fn inbox_to_chat_message_with_ctx_lang(
         "requestId": m.request_id,
         "wxId": m.wxid,
         "remoteId": m.remote_id,
-        "senderId": m.sender_id,
+        "senderId": effective_sender_id,
         "senderName": sender_name,
         "senderDisplayName": sender_display,
         "senderHasAvatar": sender_has_avatar,
@@ -1078,24 +1092,54 @@ pub(super) async fn load_message_format_context(
     rows: &[InboxMessage],
 ) -> (std::collections::HashSet<String>, bool, Option<String>) {
     let mut avatars = std::collections::HashSet::new();
+    let session = state.store.get_session().await.ok().flatten();
+    let wechat_online = state.is_wechat_online(session.is_some());
+    let self_wxid = session.map(|s| s.wxid).filter(|s| !s.trim().is_empty());
+
     let cached_urls = state.avatar_urls.read().await;
-    let sender_ids: std::collections::HashSet<&str> = rows
+    let cached_bytes = state.avatar_bytes.read().await;
+    let mut sender_ids: std::collections::HashSet<&str> = rows
         .iter()
         .filter_map(|r| r.sender_id.as_deref())
+        .filter(|s| !s.trim().is_empty())
         .collect();
+    if let Some(ref me) = self_wxid {
+        sender_ids.insert(me.as_str());
+    }
+    let storage_root = std::env::var("STORAGE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("storage"));
+    let cache_dir = storage_root.join("webui-avatars");
+
     for sid in sender_ids {
-        if cached_urls.contains_key(sid) {
+        if cached_urls.contains_key(sid) || cached_bytes.contains_key(sid) {
             avatars.insert(sid.to_string());
-        } else if let Ok(Some(c)) = state.store.get_contact(sid).await
+            continue;
+        }
+        if self_wxid.as_deref() == Some(sid) {
+            let safe_id: String = sid
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@' | '.'))
+                .collect();
+            let has_disk = ["png", "jpg", "webp"]
+                .iter()
+                .any(|ext| cache_dir.join(format!("{safe_id}.{ext}")).exists());
+            if wechat_online || has_disk {
+                avatars.insert(sid.to_string());
+                continue;
+            }
+        }
+        if let Ok(Some(c)) = state.store.get_contact(sid).await
             && !c.avatar_url.trim().is_empty()
         {
             avatars.insert(sid.to_string());
         }
     }
+    drop(cached_bytes);
     drop(cached_urls);
-    let session = state.store.get_session().await.ok().flatten();
-    let wechat_online = state.is_wechat_online(session.is_some());
-    (avatars, wechat_online, session.map(|s| s.wxid))
+    (avatars, wechat_online, self_wxid)
 }
 
 pub(super) async fn handle_v6_messages_get(

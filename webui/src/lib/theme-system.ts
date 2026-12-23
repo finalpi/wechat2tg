@@ -95,7 +95,7 @@ function readPluginPrefs(): PluginPrefsMap {
         Object.assign(out, parsed)
       }
     }
-    // Preserve legacy standalone keys for the default Campfire plugin.
+    // Preserve legacy standalone keys for the default theme plugin.
     const legacySurface = localStorage.getItem(SURFACE_KEY)
     const legacyLightSurface = localStorage.getItem(LIGHT_SURFACE_KEY)
     const legacyBubble = localStorage.getItem(BUBBLE_STYLE_KEY)

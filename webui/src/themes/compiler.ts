@@ -19,16 +19,23 @@ const CSS_VAR_KEY_RE = /^--[a-zA-Z0-9_-]{1,64}$/
 const UNSAFE_CSS_VALUE_RE = /(?:<\/style|@import|expression\s*\(|javascript:|behavior\s*:|-moz-binding)/i
 
 const LAYOUT_ENUMS = {
-  navigation: ['rail', 'sidebar'] as const,
+  navigation: ['rail', 'sidebar', 'top'] as const,
+  sidebarPosition: ['left', 'right'] as const,
+  frameStyle: ['edge', 'floating'] as const,
   railStyle: ['neutral', 'tinted'] as const,
-  headerStyle: ['floating', 'bar'] as const,
+  headerStyle: ['floating', 'bar', 'minimal'] as const,
   timelineWidth: ['full', 'centered'] as const,
   density: ['compact', 'comfortable', 'spacious'] as const,
   bubbleShape: ['tail', 'rounded', 'sharp'] as const,
-  composerStyle: ['floating', 'docked'] as const,
+  composerStyle: ['floating', 'docked', 'card'] as const,
   avatarShape: ['circle', 'rounded'] as const,
   chrome: ['flat', 'frosted'] as const,
   unreadStyle: ['pill', 'dot'] as const,
+  contactItemStyle: ['card', 'compact', 'minimal'] as const,
+  contactFilterStyle: ['tabs', 'pills', 'hidden'] as const,
+  messageLayout: ['split', 'stream'] as const,
+  avatarVisibility: ['both', 'incoming', 'none'] as const,
+  timestampStyle: ['inline', 'outside', 'hover'] as const,
 }
 
 export function sanitizeCssValue(value: unknown): string | null {
@@ -89,6 +96,8 @@ export function applyThemeLayoutToRoot(layout: ResolvedThemeLayout): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
   root.setAttribute('data-layout-nav', layout.navigation)
+  root.setAttribute('data-layout-sidebar-pos', layout.sidebarPosition)
+  root.setAttribute('data-layout-frame', layout.frameStyle)
   root.setAttribute('data-layout-rail', layout.railStyle)
   root.setAttribute('data-layout-header', layout.headerStyle)
   root.setAttribute('data-layout-timeline', layout.timelineWidth)
@@ -98,6 +107,11 @@ export function applyThemeLayoutToRoot(layout: ResolvedThemeLayout): void {
   root.setAttribute('data-layout-avatar', layout.avatarShape)
   root.setAttribute('data-layout-chrome', layout.chrome)
   root.setAttribute('data-layout-unread', layout.unreadStyle)
+  root.setAttribute('data-layout-contact-item', layout.contactItemStyle)
+  root.setAttribute('data-layout-contact-filter', layout.contactFilterStyle)
+  root.setAttribute('data-layout-message', layout.messageLayout)
+  root.setAttribute('data-layout-avatar-vis', layout.avatarVisibility)
+  root.setAttribute('data-layout-timestamp', layout.timestampStyle)
 }
 
 function formatBlock(selector: string, tokens: ThemeTokenMap): string {

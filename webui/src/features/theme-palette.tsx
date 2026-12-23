@@ -81,6 +81,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [feedback, setFeedback] = useState<{tone: 'ok' | 'err'; text: string} | null>(null)
   const [layoutExpanded, setLayoutExpanded] = useState(false)
+  const [layoutTab, setLayoutTab] = useState<'frame' | 'contacts' | 'chat'>('frame')
 
   const activeSurfaces = isDark ? darkSurfaces : lightSurfaces
   const activeSurfaceId = isDark ? surface : lightSurface
@@ -146,11 +147,15 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
         className="flex flex-col gap-1.5 overflow-hidden rounded-[12px] border border-border px-4 py-3"
         style={{background: layout.chrome === 'frosted' ? 'var(--cf-ambient-bg, var(--cf-bg-canvas))' : 'var(--cf-bg-canvas)'}}
       >
-        <div className="flex justify-start">
+        <div className="flex items-end justify-start gap-1.5">
           <div className="chat-bubble relative max-w-[82%] rounded-[var(--cf-bubble-radius,18px)] rounded-bl-[var(--cf-bubble-tail-radius,3px)] border border-[var(--cf-bubble-in-border)] bg-[var(--cf-bubble-in-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-in-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
             <span>{t('这个主题和布局插件很顺手', 'This theme + layout plugin feels great')}</span>
-            <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
-            <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-in-meta)]">16:12</span>
+            {layout.timestampStyle === 'inline' && (
+              <>
+                <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
+                <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-in-meta)]">16:12</span>
+              </>
+            )}
             {layout.bubbleShape === 'tail' && (
               <svg aria-hidden="true" viewBox="0 0 11 16" fill="none" className="pointer-events-none absolute -bottom-[1px] -left-[8px] h-[16px] w-[11px]">
                 <path fill="var(--cf-bubble-in-bg)" d="M 7.5 0 L 11 0 L 11 15.5 L 1.6 15.5 C 0.8 15.5 0.6 14.8 1.2 14.3 C 4.6 12.1 7.5 8.1 7.5 2.5 Z" />
@@ -158,22 +163,35 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
               </svg>
             )}
           </div>
+          {layout.timestampStyle === 'outside' && (
+            <span className="pb-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">16:12</span>
+          )}
         </div>
-        <div className="flex justify-end">
+        <div className={cn('flex items-end gap-1.5', layout.messageLayout === 'stream' ? 'justify-start' : 'justify-end')}>
+          {layout.timestampStyle === 'outside' && layout.messageLayout !== 'stream' && (
+            <span className="pb-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">16:13</span>
+          )}
           <div
             className="chat-bubble relative max-w-[82%] rounded-[var(--cf-bubble-radius,18px)] rounded-br-[var(--cf-bubble-tail-radius,3px)] border border-[var(--cf-bubble-out-border)] bg-[var(--cf-bubble-out-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-out-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]"
             style={{backgroundImage: 'var(--cf-bubble-out-gradient, none)'}}
           >
-            <span>{t('配色与结构布局都能随插件一键切换', 'Colors and layout structure switch together')}</span>
-            <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
-            <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-out-meta)]">16:13</span>
-            {layout.bubbleShape === 'tail' && (
+            <span>{t('联系人、聊天框与框架布局均可随插件切换', 'Contacts, chat stage & frame layouts switch together')}</span>
+            {layout.timestampStyle === 'inline' && (
+              <>
+                <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
+                <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-out-meta)]">16:13</span>
+              </>
+            )}
+            {layout.bubbleShape === 'tail' && layout.messageLayout !== 'stream' && (
               <svg aria-hidden="true" viewBox="0 0 11 16" fill="none" className="pointer-events-none absolute -bottom-[1px] -right-[8px] h-[16px] w-[11px] -scale-x-100">
                 <path fill="var(--cf-bubble-out-bg)" d="M 7.5 0 L 11 0 L 11 15.5 L 1.6 15.5 C 0.8 15.5 0.6 14.8 1.2 14.3 C 4.6 12.1 7.5 8.1 7.5 2.5 Z" />
                 <path stroke="var(--cf-bubble-out-border)" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" d="M 7.5 0 L 7.5 2.5 C 7.5 8.1 4.6 12.1 1.2 14.3 C 0.6 14.8 0.8 15.5 1.6 15.5 L 11 15.5" />
               </svg>
             )}
           </div>
+          {layout.timestampStyle === 'outside' && layout.messageLayout === 'stream' && (
+            <span className="pb-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">16:13</span>
+          )}
         </div>
       </div>
 
@@ -342,109 +360,215 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
         {!layoutExpanded && (
           <p className="text-[11px] text-muted-foreground">
             {[
-              layout.navigation === 'sidebar' ? t('2栏极简', '2-Col') : t('3栏侧轨', '3-Col Rail'),
-              layout.headerStyle === 'bar' ? t('经典顶栏', 'Header Bar') : t('悬浮胶囊', 'Floating Pill'),
-              layout.bubbleShape === 'tail' ? t('带尾气泡', 'Tailed') : layout.bubbleShape === 'rounded' ? t('圆角气泡', 'Rounded') : t('利落方角', 'Sharp'),
-              layout.chrome === 'frosted' ? t('毛玻璃', 'Frosted') : t('纯净平面', 'Flat'),
+              layout.navigation === 'sidebar' ? t('2栏极简', '2-Col') : layout.navigation === 'top' ? t('顶部导航', 'Top Nav') : t('3栏侧轨', '3-Col Rail'),
+              layout.frameStyle === 'floating' ? t('悬浮卡片', 'Floating Cards') : t('贴边全屏', 'Edge'),
+              layout.contactItemStyle === 'minimal' ? t('极简联系人', 'Minimal List') : layout.contactItemStyle === 'compact' ? t('紧凑联系人', 'Compact List') : t('大卡片联系人', 'Card List'),
+              layout.messageLayout === 'stream' ? t('左对齐流式', 'Left Stream') : t('左右气泡', 'Split Bubbles'),
             ].join(' · ')}
           </p>
         )}
         {layoutExpanded && (
-          <div className="mt-1 flex flex-col gap-2 border-t border-border/60 pt-2">
-            <LayoutOptionRow
-              label={t('页面导航', 'Navigation')}
-              value={layout.navigation}
-              options={[
-                {value: 'rail', label: t('3栏侧轨', '3-Col Rail')},
-                {value: 'sidebar', label: t('2栏极简', '2-Col Sidebar')},
-              ]}
-              onChange={v => setLayoutOption('navigation', v)}
-            />
-            {layout.navigation === 'rail' && (
-              <LayoutOptionRow
-                label={t('侧轨风格', 'Rail Style')}
-                value={layout.railStyle}
-                options={[
-                  {value: 'neutral', label: t('同色浅轨', 'Neutral')},
-                  {value: 'tinted', label: t('深色/染色', 'Tinted')},
-                ]}
-                onChange={v => setLayoutOption('railStyle', v)}
-              />
+          <div className="mt-1 flex flex-col gap-2.5 border-t border-border/60 pt-2">
+            <div className="grid grid-cols-3 gap-1 rounded-lg bg-foreground/[0.04] p-0.5">
+              {([
+                ['frame', t('整体框架', 'Frame')],
+                ['contacts', t('联系人列表', 'Contacts')],
+                ['chat', t('聊天与消息', 'Chat Box')],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setLayoutTab(key)}
+                  className={cn(
+                    'rounded-md py-1 text-[11px] font-medium transition-colors',
+                    layoutTab === key
+                      ? 'bg-background text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {layoutTab === 'frame' && (
+              <div className="flex flex-col gap-2">
+                <LayoutOptionRow
+                  label={t('导航结构', 'Navigation')}
+                  value={layout.navigation}
+                  options={[
+                    {value: 'rail', label: t('3栏侧轨', 'Rail')},
+                    {value: 'sidebar', label: t('2栏融合', '2-Col')},
+                    {value: 'top', label: t('顶部通栏', 'Top Bar')},
+                  ]}
+                  onChange={v => setLayoutOption('navigation', v)}
+                />
+                {layout.navigation === 'rail' && (
+                  <LayoutOptionRow
+                    label={t('侧轨风格', 'Rail Style')}
+                    value={layout.railStyle}
+                    options={[
+                      {value: 'neutral', label: t('同色浅轨', 'Neutral')},
+                      {value: 'tinted', label: t('深色/染色', 'Tinted')},
+                    ]}
+                    onChange={v => setLayoutOption('railStyle', v)}
+                  />
+                )}
+                <LayoutOptionRow
+                  label={t('联系人位置', 'Sidebar Side')}
+                  value={layout.sidebarPosition}
+                  options={[
+                    {value: 'left', label: t('左侧', 'Left')},
+                    {value: 'right', label: t('右侧', 'Right')},
+                  ]}
+                  onChange={v => setLayoutOption('sidebarPosition', v)}
+                />
+                <LayoutOptionRow
+                  label={t('窗口框架', 'Workspace Frame')}
+                  value={layout.frameStyle}
+                  options={[
+                    {value: 'edge', label: t('贴边平铺', 'Edge')},
+                    {value: 'floating', label: t('悬浮卡片', 'Floating')},
+                  ]}
+                  onChange={v => setLayoutOption('frameStyle', v)}
+                />
+                <LayoutOptionRow
+                  label={t('质感层次', 'Surface Chrome')}
+                  value={layout.chrome}
+                  options={[
+                    {value: 'flat', label: t('纯净平面', 'Flat')},
+                    {value: 'frosted', label: t('毛玻璃', 'Frosted')},
+                  ]}
+                  onChange={v => setLayoutOption('chrome', v)}
+                />
+                <LayoutOptionRow
+                  label={t('全局密度', 'Density')}
+                  value={layout.density}
+                  options={[
+                    {value: 'compact', label: t('紧凑', 'Compact')},
+                    {value: 'comfortable', label: t('适中', 'Balanced')},
+                    {value: 'spacious', label: t('舒展', 'Spacious')},
+                  ]}
+                  onChange={v => setLayoutOption('density', v)}
+                />
+              </div>
             )}
-            <LayoutOptionRow
-              label={t('聊天顶栏', 'Chat Header')}
-              value={layout.headerStyle}
-              options={[
-                {value: 'floating', label: t('悬浮胶囊', 'Floating')},
-                {value: 'bar', label: t('经典顶栏', 'Classic Bar')},
-              ]}
-              onChange={v => setLayoutOption('headerStyle', v)}
-            />
-            <LayoutOptionRow
-              label={t('消息宽度', 'Timeline')}
-              value={layout.timelineWidth}
-              options={[
-                {value: 'full', label: t('铺满画布', 'Full')},
-                {value: 'centered', label: t('居中阅读', 'Centered')},
-              ]}
-              onChange={v => setLayoutOption('timelineWidth', v)}
-            />
-            <LayoutOptionRow
-              label={t('气泡形态', 'Bubble Shape')}
-              value={layout.bubbleShape}
-              options={[
-                {value: 'tail', label: t('带尾巴', 'Tail')},
-                {value: 'rounded', label: t('柔和圆角', 'Rounded')},
-                {value: 'sharp', label: t('利落方角', 'Sharp')},
-              ]}
-              onChange={v => setLayoutOption('bubbleShape', v)}
-            />
-            <LayoutOptionRow
-              label={t('输入栏', 'Composer')}
-              value={layout.composerStyle}
-              options={[
-                {value: 'floating', label: t('悬浮胶囊', 'Floating')},
-                {value: 'docked', label: t('贴底通栏', 'Docked')},
-              ]}
-              onChange={v => setLayoutOption('composerStyle', v)}
-            />
-            <LayoutOptionRow
-              label={t('头像形状', 'Avatar')}
-              value={layout.avatarShape}
-              options={[
-                {value: 'circle', label: t('圆形', 'Circle')},
-                {value: 'rounded', label: t('圆角矩形', 'Rounded')},
-              ]}
-              onChange={v => setLayoutOption('avatarShape', v)}
-            />
-            <LayoutOptionRow
-              label={t('质感层次', 'Surface Chrome')}
-              value={layout.chrome}
-              options={[
-                {value: 'flat', label: t('纯净平面', 'Flat')},
-                {value: 'frosted', label: t('毛玻璃', 'Frosted')},
-              ]}
-              onChange={v => setLayoutOption('chrome', v)}
-            />
-            <LayoutOptionRow
-              label={t('信息密度', 'Density')}
-              value={layout.density}
-              options={[
-                {value: 'compact', label: t('紧凑', 'Compact')},
-                {value: 'comfortable', label: t('适中', 'Balanced')},
-                {value: 'spacious', label: t('舒展', 'Spacious')},
-              ]}
-              onChange={v => setLayoutOption('density', v)}
-            />
-            <LayoutOptionRow
-              label={t('未读样式', 'Unread')}
-              value={layout.unreadStyle}
-              options={[
-                {value: 'pill', label: t('数字徽标', 'Count Pill')},
-                {value: 'dot', label: t('极简圆点', 'Dot')},
-              ]}
-              onChange={v => setLayoutOption('unreadStyle', v)}
-            />
+
+            {layoutTab === 'contacts' && (
+              <div className="flex flex-col gap-2">
+                <LayoutOptionRow
+                  label={t('会话项样式', 'Contact Row')}
+                  value={layout.contactItemStyle}
+                  options={[
+                    {value: 'card', label: t('丰富卡片', 'Card')},
+                    {value: 'compact', label: t('紧凑单行', 'Compact')},
+                    {value: 'minimal', label: t('极简清单', 'Minimal')},
+                  ]}
+                  onChange={v => setLayoutOption('contactItemStyle', v)}
+                />
+                <LayoutOptionRow
+                  label={t('分类筛选栏', 'Filter Bar')}
+                  value={layout.contactFilterStyle}
+                  options={[
+                    {value: 'tabs', label: t('标签页', 'Tabs')},
+                    {value: 'pills', label: t('胶囊按钮', 'Pills')},
+                    {value: 'hidden', label: t('隐藏', 'Hidden')},
+                  ]}
+                  onChange={v => setLayoutOption('contactFilterStyle', v)}
+                />
+                <LayoutOptionRow
+                  label={t('头像形状', 'Avatar')}
+                  value={layout.avatarShape}
+                  options={[
+                    {value: 'circle', label: t('圆形', 'Circle')},
+                    {value: 'rounded', label: t('圆角矩形', 'Rounded')},
+                  ]}
+                  onChange={v => setLayoutOption('avatarShape', v)}
+                />
+                <LayoutOptionRow
+                  label={t('未读提示', 'Unread Badge')}
+                  value={layout.unreadStyle}
+                  options={[
+                    {value: 'pill', label: t('数字徽标', 'Count')},
+                    {value: 'dot', label: t('极简圆点', 'Dot')},
+                  ]}
+                  onChange={v => setLayoutOption('unreadStyle', v)}
+                />
+              </div>
+            )}
+
+            {layoutTab === 'chat' && (
+              <div className="flex flex-col gap-2">
+                <LayoutOptionRow
+                  label={t('聊天顶栏', 'Chat Header')}
+                  value={layout.headerStyle}
+                  options={[
+                    {value: 'floating', label: t('悬浮胶囊', 'Floating')},
+                    {value: 'bar', label: t('经典顶栏', 'Bar')},
+                    {value: 'minimal', label: t('精简细栏', 'Minimal')},
+                  ]}
+                  onChange={v => setLayoutOption('headerStyle', v)}
+                />
+                <LayoutOptionRow
+                  label={t('消息排布', 'Message Flow')}
+                  value={layout.messageLayout}
+                  options={[
+                    {value: 'split', label: t('左右分栏', 'Split')},
+                    {value: 'stream', label: t('统一左对齐', 'Left Stream')},
+                  ]}
+                  onChange={v => setLayoutOption('messageLayout', v)}
+                />
+                <LayoutOptionRow
+                  label={t('消息头像', 'Message Avatars')}
+                  value={layout.avatarVisibility}
+                  options={[
+                    {value: 'both', label: t('双方显示', 'Both')},
+                    {value: 'incoming', label: t('仅对方', 'Incoming')},
+                    {value: 'none', label: t('全部隐藏', 'Hidden')},
+                  ]}
+                  onChange={v => setLayoutOption('avatarVisibility', v)}
+                />
+                <LayoutOptionRow
+                  label={t('时间位置', 'Timestamp')}
+                  value={layout.timestampStyle}
+                  options={[
+                    {value: 'inline', label: t('气泡内嵌', 'Inline')},
+                    {value: 'outside', label: t('气泡外侧', 'Outside')},
+                    {value: 'hover', label: t('悬停显示', 'Hover')},
+                  ]}
+                  onChange={v => setLayoutOption('timestampStyle', v)}
+                />
+                <LayoutOptionRow
+                  label={t('气泡形态', 'Bubble Shape')}
+                  value={layout.bubbleShape}
+                  options={[
+                    {value: 'tail', label: t('带尾巴', 'Tail')},
+                    {value: 'rounded', label: t('柔和圆角', 'Rounded')},
+                    {value: 'sharp', label: t('利落方角', 'Sharp')},
+                  ]}
+                  onChange={v => setLayoutOption('bubbleShape', v)}
+                />
+                <LayoutOptionRow
+                  label={t('消息宽度', 'Timeline')}
+                  value={layout.timelineWidth}
+                  options={[
+                    {value: 'full', label: t('铺满画布', 'Full')},
+                    {value: 'centered', label: t('居中阅读', 'Centered')},
+                  ]}
+                  onChange={v => setLayoutOption('timelineWidth', v)}
+                />
+                <LayoutOptionRow
+                  label={t('输入栏样式', 'Composer')}
+                  value={layout.composerStyle}
+                  options={[
+                    {value: 'floating', label: t('悬浮胶囊', 'Floating')},
+                    {value: 'docked', label: t('贴底通栏', 'Docked')},
+                    {value: 'card', label: t('独立卡片', 'Card')},
+                  ]}
+                  onChange={v => setLayoutOption('composerStyle', v)}
+                />
+              </div>
+            )}
           </div>
         )}
       </div>

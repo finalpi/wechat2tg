@@ -64,6 +64,7 @@ pub(super) async fn migrate(pool: &Pool<DB>) -> Result<()> {
         "UPDATE rs.rs_outbox SET payload_json = '' WHERE status = 'sent' AND payload_json <> ''",
         "UPDATE inbox SET timestamp = timestamp / 1000 WHERE timestamp > 100000000000",
         "CREATE INDEX IF NOT EXISTS idx_inbox_visible_wxid_ts ON inbox (wxid, timestamp DESC, id DESC) WHERE COALESCE(hidden, 0) = 0",
+        "CREATE INDEX IF NOT EXISTS idx_inbox_unsynced ON inbox (wxid, telegramstatus, id) WHERE COALESCE(hidden, 0) = 0 AND COALESCE(revokestatus, 'none') <> 'revoked' AND COALESCE(telegramtracked, 0) = 1 AND telegramstatus IN ('syncing', 'failed', 'unknown', 'pending')",
     ] {
         let affected = sqlx::query(&sql(stmt)).execute(&mut *tx).await?.rows_affected();
         if stmt.starts_with("INSERT INTO rs.retired_bindings") && affected != 0 {

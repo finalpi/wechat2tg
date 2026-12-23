@@ -42,6 +42,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   publication,
   frameless = false,
   inlineTimestamp = false,
+  timestampStyle = 'inline',
   showAuthor = true,
   first = true,
   last = true,
@@ -60,6 +61,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   publication: boolean
   frameless?: boolean
   inlineTimestamp?: boolean
+  timestampStyle?: 'inline' | 'outside' | 'hover'
   showAuthor?: boolean
   first?: boolean
   last?: boolean
@@ -132,9 +134,9 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             )}
           </div>
         ) : (
-          <div className={cn('flex w-full min-w-0 flex-col gap-1', outgoing ? 'items-end' : 'items-start')}>
+          <div className={cn('wx-msg-col flex w-full min-w-0 flex-col gap-1', outgoing ? 'items-end' : 'items-start')}>
             {frameless && authorLabel}
-            <div className={cn('flex max-w-full items-center gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
+            <div className={cn('wx-msg-row flex max-w-full items-center gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
               <div className="min-w-0 max-w-[min(78vw,56ch)]">
                 <Bubble
                   variant={frameless ? 'frameless' : outgoing ? 'sent' : 'received'}
@@ -151,13 +153,13 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                       {!frameless && authorLabel}
                       {!frameless && quote}
                       {children}
-                      {!frameless && !inlineTimestamp && timestamp && (
+                      {!frameless && timestampStyle === 'inline' && !inlineTimestamp && timestamp && (
                         <span className={cn('self-end text-[11px] leading-none tabular-nums select-none', outgoing ? 'text-[color:var(--cf-bubble-out-meta)]' : 'text-[color:var(--cf-bubble-in-meta)]')}>
                           {timestamp}
                         </span>
                       )}
                     </div>
-                    {!frameless && inlineTimestamp && timestamp && (
+                    {!frameless && timestampStyle === 'inline' && inlineTimestamp && timestamp && (
                       <span className={cn('pointer-events-none absolute right-3 bottom-[8px] text-[11px] leading-none tabular-nums select-none', outgoing ? 'text-[color:var(--cf-bubble-out-meta)]' : 'text-[color:var(--cf-bubble-in-meta)]')}>
                         {timestamp}
                       </span>
@@ -171,11 +173,21 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   </BubbleContent>
                 </Bubble>
               </div>
-              {aside && (
-                <div className="wx-bubble-aside flex shrink-0 items-center gap-0.5 self-center">
+              {(!frameless && timestampStyle !== 'inline' && timestamp) || aside ? (
+                <div className="wx-bubble-aside flex shrink-0 items-center gap-1 self-end pb-0.5">
+                  {!frameless && timestampStyle === 'outside' && timestamp && (
+                    <span className="text-[11px] leading-none tabular-nums text-muted-foreground/85 select-none">
+                      {timestamp}
+                    </span>
+                  )}
+                  {!frameless && timestampStyle === 'hover' && timestamp && (
+                    <span className="wx-hover-time text-[11px] leading-none tabular-nums text-muted-foreground/85 select-none">
+                      {timestamp}
+                    </span>
+                  )}
                   {aside}
                 </div>
-              )}
+              ) : null}
             </div>
             {frameless && quote && <div className="max-w-[min(78vw,420px)]">{quote}</div>}
           </div>

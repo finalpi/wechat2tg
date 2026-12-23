@@ -1,14 +1,14 @@
 import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
-  id: 'apple',
+  id: 'minimal',
   order: 1,
   version: '1.0.0',
-  author: 'wechat2tg',
-  name: {zh: 'Apple 极简风', en: 'Apple Minimal'},
+  author: 'builtin',
+  name: {zh: '极简留白', en: 'Minimal Air'},
   description: {
-    zh: 'macOS Messages 两栏磨砂侧栏、苹果蓝灰气泡、居中消息流与悬浮输入条。',
-    en: 'macOS Messages 2-column frosted sidebar, iMessage blue bubbles, centered stream & floating composer.',
+    zh: '两栏融合侧栏、精简联系人清单、隐藏己方头像与居中专注阅读流。',
+    en: 'Two-column merged sidebar, clean contact rows, hidden self avatar, and centered reading flow.',
   },
   preview: {
     canvasLight: '#ffffff',
@@ -21,8 +21,10 @@ export default defineThemePlugin({
   },
   layout: {
     navigation: 'sidebar',
+    sidebarPosition: 'left',
+    frameStyle: 'edge',
     railStyle: 'neutral',
-    headerStyle: 'bar',
+    headerStyle: 'minimal',
     timelineWidth: 'centered',
     density: 'spacious',
     bubbleShape: 'tail',
@@ -30,6 +32,11 @@ export default defineThemePlugin({
     avatarShape: 'circle',
     chrome: 'frosted',
     unreadStyle: 'dot',
+    contactItemStyle: 'minimal',
+    contactFilterStyle: 'pills',
+    messageLayout: 'split',
+    avatarVisibility: 'incoming',
+    timestampStyle: 'hover',
   },
   metaThemeColor: {
     light: '#f5f5f7',
@@ -111,8 +118,8 @@ export default defineThemePlugin({
     light: [
       {
         id: 'silver',
-        label: {zh: '星光银 Silver', en: 'Silver'},
-        hint: {zh: '经典 macOS 浅灰磨砂', en: 'Classic macOS frosted silver'},
+        label: {zh: '星光银', en: 'Silver'},
+        hint: {zh: '轻盈浅灰磨砂质感', en: 'Crisp frosted silver'},
         swatch: '#f5f5f7',
         tokens: {
           '--cf-bg-canvas': '#ffffff',
@@ -121,7 +128,7 @@ export default defineThemePlugin({
       },
       {
         id: 'porcelain',
-        label: {zh: '暖瓷 Porcelain', en: 'Porcelain'},
+        label: {zh: '暖瓷白', en: 'Porcelain'},
         hint: {zh: '柔和暖白阅读感', en: 'Soft warm porcelain'},
         swatch: '#f8f6f2',
         tokens: {
@@ -133,8 +140,8 @@ export default defineThemePlugin({
     dark: [
       {
         id: 'space-gray',
-        label: {zh: '深空灰 Space Gray', en: 'Space Gray'},
-        hint: {zh: 'macOS 深色原生灰阶', en: 'Native macOS dark gray'},
+        label: {zh: '深空灰', en: 'Space Gray'},
+        hint: {zh: '克制中性深灰阶', en: 'Neutral refined dark gray'},
         swatch: '#1c1c1e',
         tokens: {
           '--cf-bg-canvas': '#1c1c1e',
@@ -143,7 +150,7 @@ export default defineThemePlugin({
       },
       {
         id: 'midnight-ink',
-        label: {zh: '午夜墨 Midnight', en: 'Midnight'},
+        label: {zh: '午夜墨', en: 'Midnight'},
         hint: {zh: '微蓝深邃暗色', en: 'Subtle midnight blue-black'},
         swatch: '#131722',
         tokens: {
@@ -156,21 +163,21 @@ export default defineThemePlugin({
   },
   accents: [
     {
-      id: 'apple-blue',
-      label: {zh: '苹果蓝', en: 'iMessage Blue'},
+      id: 'cobalt-blue',
+      label: {zh: '晴蓝', en: 'Cobalt Blue'},
       swatch: '#007aff',
       light: {'--cf-accent': '#007aff', '--primary-foreground': '#ffffff'},
       dark: {'--cf-accent': '#0a84ff', '--primary-foreground': '#ffffff'},
     },
     {
-      id: 'apple-green',
-      label: {zh: '短信绿', en: 'Message Green'},
+      id: 'mint-green',
+      label: {zh: '鲜绿', en: 'Fresh Green'},
       swatch: '#34c759',
       light: {'--cf-accent': '#28b84c', '--primary-foreground': '#ffffff'},
       dark: {'--cf-accent': '#30d158', '--primary-foreground': '#0e1a12'},
     },
     {
-      id: 'apple-indigo',
+      id: 'iris-indigo',
       label: {zh: '星蓝紫', en: 'Indigo'},
       swatch: '#5856d6',
       light: {'--cf-accent': '#5856d6', '--primary-foreground': '#ffffff'},
@@ -180,8 +187,8 @@ export default defineThemePlugin({
   bubbleStyles: [
     {
       id: 'solid',
-      label: {zh: '经典实色', en: 'iMessage Solid'},
-      hint: {zh: '实色高亮气泡', en: 'Classic vivid solid bubble'},
+      label: {zh: '高亮实色', en: 'Vivid Solid'},
+      hint: {zh: '高对比实色气泡', en: 'Clean vivid solid bubble'},
       contrastMode: 'solid',
       light: {
         '--cf-bubble-out-bg': 'var(--cf-accent)',
@@ -218,7 +225,7 @@ export default defineThemePlugin({
   defaults: {
     lightSurface: 'silver',
     surface: 'space-gray',
-    accent: 'apple-blue',
+    accent: 'cobalt-blue',
     bubbleStyle: 'solid',
   },
 })

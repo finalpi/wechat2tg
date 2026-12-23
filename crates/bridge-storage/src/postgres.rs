@@ -1989,6 +1989,7 @@ impl BridgeStore for PostgresStore {
              WHERE COALESCE(hidden, 0) = 0
                AND COALESCE(revokestatus, 'none') <> 'revoked'
                AND COALESCE(telegramtracked, 0) = 1
+               AND telegramstatus IN ('syncing', 'failed', 'unknown', 'pending')
                -- Include 'unknown' per `durable.rs` delivery-safety contract (uncertain sends need deliberate retry).
                AND (
                    telegramstatus IN ('syncing', 'failed', 'unknown')

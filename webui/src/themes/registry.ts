@@ -2,7 +2,7 @@ import {validateThemePlugin} from './compiler'
 import type {ThemePlugin} from './types'
 
 export const CUSTOM_THEMES_STORAGE_KEY = 'webui-custom-themes-v1'
-export const DEFAULT_THEME_PLUGIN_ID = 'campfire'
+export const DEFAULT_THEME_PLUGIN_ID = 'classic'
 const MAX_CUSTOM_THEMES = 24
 
 type BuiltinModule = {default?: ThemePlugin}

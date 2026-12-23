@@ -1,45 +1,99 @@
-# WebUI Theme & Layout Plugins
+# WebUI Theme & Layout Plugin System
 
-WebUI themes are self-contained plugins covering **both visual tokens AND structural layouts** (navigation rail vs 2-column sidebar, floating pill vs full-width header bar, centered vs full timeline, bubble tails/shapes, floating vs docked composer, frosted glass chrome, avatar shapes, and density).
+All WebUI themes and layout presets live as self-contained plugins under `webui/src/themes/builtin/` and are auto-discovered at build time via `import.meta.glob('./builtin/*.ts', { eager: true })`. Users can also import or export runtime `.theme.json` packs directly from the Theme Palette dialog.
 
-## 1. Built-in Plugin (1 File, Auto-Discovered)
+All tokens and layout switches apply via **CSP-safe CSSOM** (`document.documentElement.style.setProperty`) + `data-layout-*` HTML attributes (zero inline `<style>` tags required).
 
-Drop a single `.ts` file in `webui/src/themes/builtin/<id>.ts`:
+## Adding a Built-in Theme Plugin
+
+1. Create a new file `webui/src/themes/builtin/<your-id>.ts`.
+2. Export a `defineThemePlugin({ ... })` object as `export default`.
+3. Rebuild WebUI — no registration file edits required.
 
 ```ts
 import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
-  id: 'my-theme',
+  id: 'nordic-mist',
   order: 20,
   version: '1.0.0',
   author: 'your-name',
-  name: {zh: '我的主题', en: 'My Theme'},
-  description: {zh: '自定义布局与配色', en: 'Custom layout & palette'},
-  preview: {canvasLight: '#ffffff', canvasDark: '#14161a', accent: '#007aff'},
+  name: {zh: '北欧薄雾', en: 'Nordic Mist'},
+  description: {
+    zh: '柔和冷灰蓝配色 + 悬浮圆角卡片框架与精简联系人列表。',
+    en: 'Cool muted slate palette with floating card frame and compact contacts.',
+  },
+  preview: {
+    canvasLight: '#eceff4',
+    canvasDark: '#2e3440',
+    accent: '#5e81ac',
+  },
   layout: {
-    navigation: 'sidebar',    // 'rail' (3-col) | 'sidebar' (2-col macOS)
-    railStyle: 'neutral',     // 'neutral' | 'tinted'
-    headerStyle: 'bar',       // 'floating' | 'bar'
-    timelineWidth: 'centered',// 'full' | 'centered'
-    density: 'comfortable',   // 'compact' | 'comfortable' | 'spacious'
-    bubbleShape: 'tail',      // 'tail' | 'rounded' | 'sharp'
-    composerStyle: 'floating',// 'floating' | 'docked'
-    avatarShape: 'circle',    // 'circle' | 'rounded'
-    chrome: 'frosted',        // 'flat' | 'frosted'
-    unreadStyle: 'dot',       // 'pill' | 'dot'
+    navigation: 'top',
+    sidebarPosition: 'left',
+    frameStyle: 'floating',
+    headerStyle: 'bar',
+    contactItemStyle: 'compact',
+    contactFilterStyle: 'pills',
+    messageLayout: 'split',
+    avatarVisibility: 'incoming',
+    timestampStyle: 'inline',
+    bubbleShape: 'rounded',
+    composerStyle: 'floating',
+    avatarShape: 'rounded',
+    chrome: 'flat',
+    density: 'comfortable',
+    unreadStyle: 'pill',
   },
   tokens: {
-    light: { '--cf-bg-canvas': '#ffffff', '--cf-accent': '#007aff' },
-    dark: { '--cf-bg-canvas': '#1c1c1e', '--cf-accent': '#0a84ff' },
+    light: {
+      '--cf-bg-canvas': '#eceff4',
+      '--cf-bg-rail': '#e5e9f0',
+      '--cf-bg-elevated': '#ffffff',
+      '--cf-text-primary': '#2e3440',
+      '--cf-text-muted': '#4c566a',
+      '--cf-border': '#d8dee9',
+      '--cf-accent': '#5e81ac',
+      '--primary-foreground': '#ffffff',
+    },
+    dark: {
+      '--cf-bg-canvas': '#2e3440',
+      '--cf-bg-rail': '#272c36',
+      '--cf-bg-elevated': '#3b4252',
+      '--cf-text-primary': '#eceff4',
+      '--cf-text-muted': '#d8dee9',
+      '--cf-border': '#434c5e',
+      '--cf-accent': '#88c0d0',
+      '--primary-foreground': '#2e3440',
+    },
   },
 })
 ```
 
-`webui/src/themes/registry.ts` automatically discovers all `builtin/*.ts` modules via Vite `import.meta.glob` — no wiring edits required.
+## Declarative `layout` Properties
 
-## 2. Runtime JSON Theme Pack (No Rebuild Needed)
+Every plugin can reshape all major UI areas:
 
-Click **Export** inside WebUI's **Theme Plugins & Palette** dialog to export the active theme (including your current layout mix-and-match!) as a `.theme.json` file, edit tokens or `layout` fields, and click **Import** to activate immediately.
+| Category | Property | Values |
+|---|---|---|
+| Frame & Nav | `navigation` | `'rail'` (3-col icon rail) \| `'sidebar'` (2-col merged sidebar) \| `'top'` (top nav bar) |
+| Frame & Nav | `sidebarPosition` | `'left'` \| `'right'` |
+| Frame & Nav | `frameStyle` | `'edge'` (edge-to-edge) \| `'floating'` (independent rounded cards) |
+| Frame & Nav | `railStyle` | `'neutral'` \| `'tinted'` |
+| Frame & Nav | `chrome` | `'flat'` \| `'frosted'` (backdrop blur + optional `--cf-ambient-bg`) |
+| Contacts | `contactItemStyle` | `'card'` (rich multi-line) \| `'compact'` (single-line + accent bar) \| `'minimal'` (ultra-clean) |
+| Contacts | `contactFilterStyle` | `'tabs'` \| `'pills'` \| `'hidden'` |
+| Contacts | `unreadStyle` | `'pill'` (count badge) \| `'dot'` (minimal dot) |
+| Contacts | `avatarShape` | `'circle'` \| `'rounded'` |
+| Chat & Messages | `headerStyle` | `'floating'` (pill) \| `'bar'` (classic full bar) \| `'minimal'` (slim bar) |
+| Chat & Messages | `messageLayout` | `'split'` (left/right) \| `'stream'` (unified left-aligned stream) |
+| Chat & Messages | `avatarVisibility` | `'both'` \| `'incoming'` (hide own avatar) \| `'none'` |
+| Chat & Messages | `timestampStyle` | `'inline'` \| `'outside'` \| `'hover'` |
+| Chat & Messages | `bubbleShape` | `'tail'` \| `'rounded'` \| `'sharp'` |
+| Chat & Messages | `timelineWidth` | `'full'` \| `'centered'` (820px reading column) |
+| Chat & Messages | `composerStyle` | `'floating'` \| `'docked'` \| `'card'` |
+| Global | `density` | `'compact'` \| `'comfortable'` \| `'spacious'` |
 
-All CSS tokens are applied via CSP-safe CSSOM (`document.documentElement.style.setProperty`) and layout attributes (`data-layout-*`) under strict `style-src 'self'`.
+## Runtime JSON Theme Packs
+
+Open the Theme Palette dialog and click **Export** to download any active theme (including your current layout mix-and-match) as `<id>.theme.json`, edit `id`, `name`, `layout`, and `tokens`, then click **Import** to activate it immediately.

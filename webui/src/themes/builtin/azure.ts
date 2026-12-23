@@ -1,17 +1,19 @@
 import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
-  id: 'telegram',
+  id: 'azure',
   order: 4,
   version: '1.0.0',
-  author: 'wechat2tg',
-  name: {zh: 'Telegram 原生', en: 'Telegram Native'},
+  author: 'builtin',
+  name: {zh: '晴空蓝调', en: 'Azure Stream'},
   description: {
-    zh: '经典 Telegram Desktop / macOS 蓝白与午夜蓝配色，顶栏通栏与高对比气泡。',
-    en: 'Classic Telegram Desktop & macOS sky-blue day and deep navy night palette with top bar.',
+    zh: '晴蓝日间与午夜深蓝配色，全宽顶栏、经典大卡片联系人与清透气泡。',
+    en: 'Sky-blue daytime and deep navy night palette with classic header bar and crisp bubbles.',
   },
   layout: {
     navigation: 'rail',
+    sidebarPosition: 'left',
+    frameStyle: 'edge',
     railStyle: 'neutral',
     headerStyle: 'bar',
     timelineWidth: 'full',
@@ -21,6 +23,11 @@ export default defineThemePlugin({
     avatarShape: 'circle',
     chrome: 'flat',
     unreadStyle: 'pill',
+    contactItemStyle: 'card',
+    contactFilterStyle: 'tabs',
+    messageLayout: 'split',
+    avatarVisibility: 'incoming',
+    timestampStyle: 'inline',
   },
   preview: {
     canvasLight: '#e7ebf0',
@@ -87,8 +94,8 @@ export default defineThemePlugin({
     light: [
       {
         id: 'day-classic',
-        label: {zh: '经典浅蓝灰', en: 'Classic Day'},
-        hint: {zh: 'Telegram 桌面版默认画布', en: 'Classic Telegram Desktop canvas'},
+        label: {zh: '晴空浅灰', en: 'Sky Mist'},
+        hint: {zh: '清透蓝灰日间画布', en: 'Crisp blue-gray canvas'},
         swatch: '#e7ebf0',
         tokens: {
           '--cf-bg-canvas': '#e7ebf0',
@@ -121,8 +128,8 @@ export default defineThemePlugin({
     dark: [
       {
         id: 'night-blue',
-        label: {zh: '经典夜蓝', en: 'Night Blue'},
-        hint: {zh: 'Telegram 默认深蓝夜色', en: 'Signature Telegram dark navy'},
+        label: {zh: '午夜深蓝', en: 'Night Blue'},
+        hint: {zh: '深邃海蓝夜色画布', en: 'Deep marine night palette'},
         swatch: '#17212b',
         tokens: {
           '--cf-bg-canvas': '#0e1621',
@@ -134,7 +141,7 @@ export default defineThemePlugin({
       },
       {
         id: 'night-obsidian',
-        label: {zh: '纯黑 OLED', en: 'OLED Night'},
+        label: {zh: '纯黑夜幕', en: 'OLED Night'},
         hint: {zh: '更纯粹的深邃暗黑', en: 'True dark OLED night mode'},
         swatch: '#121212',
         tokens: {
@@ -152,28 +159,28 @@ export default defineThemePlugin({
   },
   accents: [
     {
-      id: 'tg-blue',
-      label: {zh: '电报蓝', en: 'TG Blue'},
+      id: 'azure-blue',
+      label: {zh: '晴空蓝', en: 'Azure Blue'},
       swatch: '#3390ec',
       light: {'--cf-accent': '#3390ec', '--primary-foreground': '#ffffff'},
       dark: {'--cf-accent': '#5288c1', '--primary-foreground': '#ffffff'},
     },
     {
-      id: 'tg-purple',
+      id: 'azure-purple',
       label: {zh: '紫罗兰', en: 'Violet'},
       swatch: '#7c5cff',
       light: {'--cf-accent': '#7c5cff', '--primary-foreground': '#ffffff'},
       dark: {'--cf-accent': '#8f75ff', '--primary-foreground': '#ffffff'},
     },
     {
-      id: 'tg-green',
+      id: 'azure-green',
       label: {zh: '森林绿', en: 'Forest'},
       swatch: '#31b545',
       light: {'--cf-accent': '#2ea043', '--primary-foreground': '#ffffff'},
       dark: {'--cf-accent': '#42b861', '--primary-foreground': '#0e1621'},
     },
     {
-      id: 'tg-orange',
+      id: 'azure-orange',
       label: {zh: '日落橙', en: 'Sunset'},
       swatch: '#e87a30',
       light: {'--cf-accent': '#dd6b20', '--primary-foreground': '#ffffff'},
@@ -233,7 +240,7 @@ export default defineThemePlugin({
   defaults: {
     lightSurface: 'day-classic',
     surface: 'night-blue',
-    accent: 'tg-blue',
+    accent: 'azure-blue',
     bubbleStyle: 'classic',
   },
 })

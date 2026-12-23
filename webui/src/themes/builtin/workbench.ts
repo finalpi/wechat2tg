@@ -4,11 +4,11 @@ export default defineThemePlugin({
   id: 'workbench',
   order: 2,
   version: '1.0.0',
-  author: 'wechat2tg',
-  name: {zh: '多渠道工作台', en: 'Bridge Workbench'},
+  author: 'builtin',
+  name: {zh: '高效工作台', en: 'Focus Workbench'},
   description: {
-    zh: 'Chatwoot + shadcn-chat 三栏紧凑效率工作台，贴底输入栏与清晰边框分层。',
-    en: 'Compact 3-column Chatwoot / shadcn-chat workbench with docked composer and crisp borders.',
+    zh: '高密度三栏效率界面、紧凑单行联系人、外置时间戳与独立卡片输入区。',
+    en: 'High-density 3-column workspace with compact contact rows, outside timestamps, and card composer.',
   },
   preview: {
     canvasLight: '#fcfcfd',
@@ -21,15 +21,22 @@ export default defineThemePlugin({
   },
   layout: {
     navigation: 'rail',
+    sidebarPosition: 'left',
+    frameStyle: 'edge',
     railStyle: 'neutral',
     headerStyle: 'bar',
     timelineWidth: 'full',
     density: 'compact',
     bubbleShape: 'rounded',
-    composerStyle: 'docked',
+    composerStyle: 'card',
     avatarShape: 'rounded',
     chrome: 'flat',
     unreadStyle: 'pill',
+    contactItemStyle: 'compact',
+    contactFilterStyle: 'pills',
+    messageLayout: 'stream',
+    avatarVisibility: 'both',
+    timestampStyle: 'outside',
   },
   metaThemeColor: {
     light: '#ffffff',
@@ -38,9 +45,9 @@ export default defineThemePlugin({
   tokens: {
     light: {
       '--radius': '0.5rem',
-      '--cf-bubble-radius': '14px',
+      '--cf-bubble-radius': '12px',
       '--cf-bubble-group-radius': '6px',
-      '--cf-bubble-tail-radius': '6px',
+      '--cf-bubble-tail-radius': '12px',
       '--cf-bg-canvas': '#fcfcfd',
       '--cf-bg-rail': '#ffffff',
       '--cf-bg-elevated': '#ffffff',
@@ -72,9 +79,9 @@ export default defineThemePlugin({
     },
     dark: {
       '--radius': '0.5rem',
-      '--cf-bubble-radius': '14px',
+      '--cf-bubble-radius': '12px',
       '--cf-bubble-group-radius': '6px',
-      '--cf-bubble-tail-radius': '6px',
+      '--cf-bubble-tail-radius': '12px',
       '--cf-bg-canvas': '#0c0c0f',
       '--cf-bg-rail': '#09090b',
       '--cf-bg-elevated': '#141417',
@@ -109,15 +116,15 @@ export default defineThemePlugin({
     light: [
       {
         id: 'zinc-light',
-        label: {zh: '极简白 Zinc', en: 'Zinc Light'},
-        hint: {zh: 'shadcn 默认高对比工作台', en: 'Crisp high-contrast zinc'},
+        label: {zh: '极简白', en: 'Crisp Zinc'},
+        hint: {zh: '高对比中性浅色画布', en: 'High-contrast neutral zinc'},
         swatch: '#fcfcfd',
         tokens: {'--cf-bg-canvas': '#fcfcfd', '--cf-bg-rail': '#ffffff'},
       },
       {
         id: 'slate-light',
-        label: {zh: '冷静灰 Slate', en: 'Slate Light'},
-        hint: {zh: '柔和蓝灰工作台', en: 'Cool slate workspace'},
+        label: {zh: '冷静灰', en: 'Cool Slate'},
+        hint: {zh: '柔和蓝灰工作区', en: 'Cool slate workspace'},
         swatch: '#f1f5f9',
         tokens: {'--cf-bg-canvas': '#f8fafc', '--cf-bg-rail': '#f1f5f9'},
       },
@@ -125,15 +132,15 @@ export default defineThemePlugin({
     dark: [
       {
         id: 'zinc-dark',
-        label: {zh: '深黑 Zinc', en: 'Zinc Dark'},
-        hint: {zh: '纯粹深黑效率界面', en: 'Pure dark zinc workspace'},
+        label: {zh: '纯粹深黑', en: 'Dark Zinc'},
+        hint: {zh: '高对比暗调界面', en: 'Pure dark workspace'},
         swatch: '#09090b',
         tokens: {'--cf-bg-canvas': '#0c0c0f', '--cf-bg-rail': '#09090b'},
       },
       {
         id: 'slate-dark',
-        label: {zh: '深蓝灰 Slate', en: 'Slate Dark'},
-        hint: {zh: '柔和蓝黑护眼工作台', en: 'Soft blue-dark workspace'},
+        label: {zh: '深蓝灰', en: 'Dark Slate'},
+        hint: {zh: '柔和蓝黑护眼界面', en: 'Soft blue-dark workspace'},
         swatch: '#0f172a',
         tokens: {
           '--cf-bg-canvas': '#0f172a',
@@ -148,7 +155,7 @@ export default defineThemePlugin({
   accents: [
     {
       id: 'wb-blue',
-      label: {zh: '工作台蓝', en: 'Royal Blue'},
+      label: {zh: '深海蓝', en: 'Royal Blue'},
       swatch: '#2563eb',
       light: {'--cf-accent': '#2563eb', '--primary-foreground': '#ffffff'},
       dark: {'--cf-accent': '#3b82f6', '--primary-foreground': '#ffffff'},
