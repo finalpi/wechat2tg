@@ -556,36 +556,61 @@
     font-size: 11.5px;
   }
 
-  /* Chat stage wallpaper: none | dots | pattern (Telegram subtle woven texture) | aurora */
+  /* Global & bubble roundness scale (overrides active theme radius cleanly when set) */
+  [data-layout-radius="sharp"] {
+    --radius: 0.25rem !important;
+    --cf-bubble-radius: 6px !important;
+    --cf-bubble-group-radius: 4px !important;
+    --cf-bubble-tail-radius: 4px !important;
+  }
+  [data-layout-radius="soft"] {
+    --radius: 0.5rem !important;
+    --cf-bubble-radius: 12px !important;
+    --cf-bubble-group-radius: 5px !important;
+    --cf-bubble-tail-radius: 4px !important;
+  }
+  [data-layout-radius="round"] {
+    --radius: 0.75rem !important;
+    --cf-bubble-radius: 18px !important;
+    --cf-bubble-group-radius: 6px !important;
+    --cf-bubble-tail-radius: 3px !important;
+  }
+  [data-layout-radius="pill"] {
+    --radius: 1rem !important;
+    --cf-bubble-radius: 22px !important;
+    --cf-bubble-group-radius: 8px !important;
+    --cf-bubble-tail-radius: 4px !important;
+  }
+
+  /* Chat stage wallpapers: none | dots | grid | pattern | aurora */
+  [data-layout-wallpaper="none"] .wx-chat-stage {
+    background-image: none;
+  }
   [data-layout-wallpaper="dots"] .wx-chat-stage {
-    background-image: radial-gradient(color-mix(in oklch, var(--cf-ink) 10%, transparent) 1px, transparent 1px);
-    background-size: 18px 18px;
+    background-image:
+      radial-gradient(ellipse at 50% 0%, color-mix(in oklch, var(--cf-accent) 7%, transparent) 0%, transparent 55%),
+      radial-gradient(color-mix(in oklch, var(--cf-ink) 16%, transparent) 1.35px, transparent 1.35px);
+    background-size: 100% 100%, 20px 20px;
+    background-position: 0 0, 10px 10px;
+  }
+  [data-layout-wallpaper="grid"] .wx-chat-stage {
+    background-image:
+      linear-gradient(to right, color-mix(in oklch, var(--cf-ink) 8.5%, transparent) 1px, transparent 1px),
+      linear-gradient(to bottom, color-mix(in oklch, var(--cf-ink) 8.5%, transparent) 1px, transparent 1px);
+    background-size: 26px 26px;
   }
   [data-layout-wallpaper="pattern"] .wx-chat-stage {
     background-image:
-      radial-gradient(circle at 20% 25%, color-mix(in oklch, var(--cf-accent) 9%, transparent) 0%, transparent 48%),
-      radial-gradient(circle at 82% 76%, color-mix(in oklch, var(--cf-accent) 7%, transparent) 0%, transparent 52%),
-      repeating-linear-gradient(
-        45deg,
-        color-mix(in oklch, var(--cf-ink) 2.5%, transparent) 0px,
-        color-mix(in oklch, var(--cf-ink) 2.5%, transparent) 1px,
-        transparent 1px,
-        transparent 16px
-      ),
-      repeating-linear-gradient(
-        -45deg,
-        color-mix(in oklch, var(--cf-ink) 2%, transparent) 0px,
-        color-mix(in oklch, var(--cf-ink) 2%, transparent) 1px,
-        transparent 1px,
-        transparent 16px
-      );
+      radial-gradient(circle at 18% 22%, color-mix(in oklch, var(--cf-accent) 12%, transparent) 0%, transparent 52%),
+      radial-gradient(circle at 84% 78%, color-mix(in oklch, var(--cf-accent) 9%, transparent) 0%, transparent 54%),
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120' fill='none' stroke='%2364748b' stroke-opacity='0.24' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 24c0-4 4-7 9-7h6c5 0 9 3 9 7s-4 7-9 7h-2l-5 4v-4c-4-1-8-3-8-7Z'/%3E%3Cpath d='M86 19l14-4-5 14-3-6-6-4Z'/%3E%3Ccircle cx='62' cy='58' r='2.2' fill='%2364748b' fill-opacity='0.22' stroke='none'/%3E%3Cpath d='M22 86l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7L22 86Z'/%3E%3Cpath d='M78 82c0-3.5 3.5-6 8-6h5c4.5 0 8 2.5 8 6s-3.5 6-8 6h-1.5l-4.5 3.5V88c-3.5-.8-7-2.8-7-6Z'/%3E%3Ccircle cx='106' cy='52' r='4.5'/%3E%3Cpath d='M48 16c2 2 6 2 8 0'/%3E%3Cpath d='M50 104l4-4 4 4'/%3E%3C/svg%3E");
+    background-size: 100% 100%, 100% 100%, 120px 120px;
   }
   [data-layout-wallpaper="aurora"] .wx-chat-stage {
-    background-image: var(
-      --cf-ambient-bg,
-      radial-gradient(circle at 18% 20%, color-mix(in oklch, var(--cf-accent) 14%, transparent) 0%, transparent 45%),
-      radial-gradient(circle at 85% 80%, color-mix(in oklch, var(--cf-accent) 10%, transparent) 0%, transparent 48%)
-    );
+    background-image:
+      radial-gradient(ellipse 68% 54% at 14% 12%, color-mix(in oklch, var(--cf-accent) 20%, transparent) 0%, transparent 62%),
+      radial-gradient(ellipse 58% 50% at 88% 86%, color-mix(in oklch, var(--cf-accent) 16%, transparent) 0%, transparent 64%),
+      radial-gradient(ellipse 46% 40% at 80% 16%, color-mix(in oklch, var(--cf-ink) 7%, transparent) 0%, transparent 60%);
   }
 
   /* Timeline reading width: full (default) | centered (focused 820px reading column) */
@@ -683,12 +708,95 @@
     background: transparent;
   }
 
+  /* Panel visibility overrides controlled by Visual Appearance Studio & Theme plugins */
+  [data-layout-nav-vis="hide"] .wx-nav-rail,
+  [data-layout-nav-vis="hide"] .wx-top-nav {
+    display: none !important;
+  }
+  [data-layout-sidebar-vis="hide"] .wx-sidebar {
+    display: none !important;
+  }
+  [data-layout-header-vis="hide"] .wx-chat-header-bar,
+  [data-layout-header-vis="hide"] .wx-chat-stage > header {
+    display: none !important;
+  }
+  [data-layout-header-vis="hide"] .wx-chat-timeline {
+    padding-top: 1rem !important;
+  }
+
+  /* Per-icon navigation visibility controlled directly in Visual Edit Mode */
+  [data-hide-nav-account="true"]:not([data-wx-visual-editing="true"]) [data-nav-item="account"],
+  [data-hide-nav-chats="true"]:not([data-wx-visual-editing="true"]) [data-nav-item="chats"],
+  [data-hide-nav-directory="true"]:not([data-wx-visual-editing="true"]) [data-nav-item="directory"],
+  [data-hide-nav-moments="true"]:not([data-wx-visual-editing="true"]) [data-nav-item="moments"],
+  [data-hide-nav-notifications="true"]:not([data-wx-visual-editing="true"]) [data-nav-item="notifications"],
+  [data-hide-nav-theme="true"]:not([data-wx-visual-editing="true"]) [data-nav-item="theme"],
+  [data-hide-nav-settings="true"]:not([data-wx-visual-editing="true"]) [data-nav-item="settings"],
+  [data-hide-nav-logout="true"]:not([data-wx-visual-editing="true"]) [data-nav-item="logout"] {
+    display: none !important;
+  }
+  [data-wx-visual-editing="true"][data-hide-nav-account="true"] [data-nav-item="account"],
+  [data-wx-visual-editing="true"][data-hide-nav-chats="true"] [data-nav-item="chats"],
+  [data-wx-visual-editing="true"][data-hide-nav-directory="true"] [data-nav-item="directory"],
+  [data-wx-visual-editing="true"][data-hide-nav-moments="true"] [data-nav-item="moments"],
+  [data-wx-visual-editing="true"][data-hide-nav-notifications="true"] [data-nav-item="notifications"],
+  [data-wx-visual-editing="true"][data-hide-nav-theme="true"] [data-nav-item="theme"],
+  [data-wx-visual-editing="true"][data-hide-nav-settings="true"] [data-nav-item="settings"],
+  [data-wx-visual-editing="true"][data-hide-nav-logout="true"] [data-nav-item="logout"] {
+    opacity: 0.28 !important;
+    outline: 1.5px dashed var(--muted-foreground) !important;
+    outline-offset: -2px;
+    border-radius: 10px;
+  }
+
+  /* Per-tab filter visibility in sidebar controlled directly in Visual Edit Mode */
+  [data-hide-filter-all="true"]:not([data-wx-visual-editing="true"]) [data-filter-tab="all"],
+  [data-hide-filter-unread="true"]:not([data-wx-visual-editing="true"]) [data-filter-tab="unread"],
+  [data-hide-filter-group="true"]:not([data-wx-visual-editing="true"]) [data-filter-tab="group"],
+  [data-hide-filter-contact="true"]:not([data-wx-visual-editing="true"]) [data-filter-tab="contact"],
+  [data-hide-filter-official="true"]:not([data-wx-visual-editing="true"]) [data-filter-tab="official"] {
+    display: none !important;
+  }
+  [data-wx-visual-editing="true"][data-hide-filter-all="true"] [data-filter-tab="all"],
+  [data-wx-visual-editing="true"][data-hide-filter-unread="true"] [data-filter-tab="unread"],
+  [data-wx-visual-editing="true"][data-hide-filter-group="true"] [data-filter-tab="group"],
+  [data-wx-visual-editing="true"][data-hide-filter-contact="true"] [data-filter-tab="contact"],
+  [data-wx-visual-editing="true"][data-hide-filter-official="true"] [data-filter-tab="official"] {
+    opacity: 0.28 !important;
+    outline: 1.5px dashed var(--muted-foreground) !important;
+    outline-offset: -2px;
+    border-radius: 6px;
+  }
+
+  /* Visual click-to-edit freeze mode: disable text selection, Ctrl+A, & normal interactive cursors on underlying UI */
+  [data-wx-visual-editing="true"] {
+    user-select: none !important;
+    -webkit-user-select: none !important;
+  }
+  [data-wx-visual-editing="true"] :not([data-wx-visual-editor]):not([data-wx-visual-editor] *) {
+    user-select: none !important;
+    -webkit-user-select: none !important;
+    cursor: default !important;
+  }
+  [data-wx-visual-editing="true"] :is(input, textarea, [contenteditable]):not([data-wx-visual-editor] *) {
+    caret-color: transparent !important;
+  }
+  [data-wx-visual-editing="true"] .wx-bubble-aside {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+  [data-wx-visual-editing="true"] [data-wx-visual-editor],
+  [data-wx-visual-editing="true"] [data-wx-visual-editor] * {
+    user-select: auto;
+    -webkit-user-select: auto;
+  }
+
   /* Translucent frosted glass chrome + ambient backdrop */
   [data-layout-chrome="frosted"] .wx-stage-root {
     background: var(--cf-ambient-bg, var(--background));
   }
   [data-layout-chrome="frosted"] .wx-chat-stage {
-    background: var(--cf-bg-canvas);
+    background-color: var(--cf-bg-canvas);
     backdrop-filter: blur(18px) saturate(145%);
     -webkit-backdrop-filter: blur(18px) saturate(145%);
   }

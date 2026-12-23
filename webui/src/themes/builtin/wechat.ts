@@ -5,7 +5,7 @@ export default defineThemePlugin({
   order: 1,
   version: '2.0.0',
   author: 'builtin',
-  name: {zh: '微信经典', en: 'WeChat Classic'},
+  name: {zh: '微信', en: 'WeChat'},
   description: {
     zh: '高还原微信桌面端：深墨侧轨、方正头像顶部对齐、尖角绿气泡、紧凑搜索顶栏与经典多行输入面板。',
     en: 'Faithful WeChat Desktop layout: charcoal rail, top-aligned squircle avatars, pointer green bubbles, and classic multi-line composer panel.',

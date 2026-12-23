@@ -27,6 +27,7 @@ const LAYOUT_ENUMS = {
   timelineWidth: ['full', 'centered'] as const,
   density: ['compact', 'comfortable', 'spacious'] as const,
   bubbleShape: ['tail', 'pointer', 'rounded', 'sharp'] as const,
+  radiusStyle: ['default', 'sharp', 'soft', 'round', 'pill'] as const,
   composerStyle: ['floating', 'bar', 'panel', 'card'] as const,
   avatarShape: ['circle', 'rounded', 'square'] as const,
   avatarPosition: ['bottom', 'top'] as const,
@@ -37,9 +38,12 @@ const LAYOUT_ENUMS = {
   contactFilterStyle: ['tabs', 'pills', 'hidden'] as const,
   messageLayout: ['split', 'stream'] as const,
   avatarVisibility: ['both', 'incoming', 'none'] as const,
+  navVisibility: ['show', 'hide'] as const,
+  sidebarVisibility: ['show', 'hide'] as const,
+  headerVisibility: ['show', 'hide'] as const,
   timestampStyle: ['inline', 'outside', 'hover'] as const,
   dayDividerStyle: ['line', 'pill', 'plain'] as const,
-  chatWallpaper: ['none', 'dots', 'pattern', 'aurora'] as const,
+  chatWallpaper: ['none', 'dots', 'grid', 'pattern', 'aurora'] as const,
 }
 
 export function sanitizeCssValue(value: unknown): string | null {
@@ -109,6 +113,7 @@ export function applyThemeLayoutToRoot(layout: ResolvedThemeLayout): void {
   root.setAttribute('data-layout-timeline', layout.timelineWidth)
   root.setAttribute('data-layout-density', layout.density)
   root.setAttribute('data-layout-bubble', layout.bubbleShape)
+  root.setAttribute('data-layout-radius', layout.radiusStyle)
   root.setAttribute('data-layout-composer', layout.composerStyle)
   root.setAttribute('data-layout-avatar', layout.avatarShape)
   root.setAttribute('data-layout-avatar-pos', layout.avatarPosition)
@@ -119,6 +124,9 @@ export function applyThemeLayoutToRoot(layout: ResolvedThemeLayout): void {
   root.setAttribute('data-layout-contact-filter', layout.contactFilterStyle)
   root.setAttribute('data-layout-message', layout.messageLayout)
   root.setAttribute('data-layout-avatar-vis', layout.avatarVisibility)
+  root.setAttribute('data-layout-nav-vis', layout.navVisibility)
+  root.setAttribute('data-layout-sidebar-vis', layout.sidebarVisibility)
+  root.setAttribute('data-layout-header-vis', layout.headerVisibility)
   root.setAttribute('data-layout-timestamp', layout.timestampStyle)
   root.setAttribute('data-layout-divider', layout.dayDividerStyle)
   root.setAttribute('data-layout-wallpaper', layout.chatWallpaper)

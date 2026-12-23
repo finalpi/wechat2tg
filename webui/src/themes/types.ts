@@ -48,6 +48,7 @@ export type ThemeHeaderStyle = 'floating' | 'bar' | 'minimal'
 export type ThemeTimelineWidth = 'full' | 'centered'
 export type ThemeDensity = 'compact' | 'comfortable' | 'spacious'
 export type ThemeBubbleShape = 'tail' | 'pointer' | 'rounded' | 'sharp'
+export type ThemeRadiusStyle = 'default' | 'sharp' | 'soft' | 'round' | 'pill'
 export type ThemeComposerStyle = 'floating' | 'bar' | 'panel' | 'card'
 export type ThemeAvatarShape = 'circle' | 'rounded' | 'square'
 export type ThemeAvatarPosition = 'bottom' | 'top'
@@ -58,9 +59,10 @@ export type ThemeContactItemStyle = 'card' | 'compact' | 'minimal'
 export type ThemeContactFilterStyle = 'tabs' | 'pills' | 'hidden'
 export type ThemeMessageLayout = 'split' | 'stream'
 export type ThemeAvatarVisibility = 'both' | 'incoming' | 'none'
+export type ThemePanelVisibility = 'show' | 'hide'
 export type ThemeTimestampStyle = 'inline' | 'outside' | 'hover'
 export type ThemeDayDividerStyle = 'line' | 'pill' | 'plain'
-export type ThemeChatWallpaper = 'none' | 'dots' | 'pattern' | 'aurora'
+export type ThemeChatWallpaper = 'none' | 'dots' | 'grid' | 'pattern' | 'aurora'
 
 /**
  * Complete declarative layout blueprint for a theme plugin.
@@ -77,6 +79,7 @@ export interface ThemeLayoutConfig {
   timelineWidth?: ThemeTimelineWidth
   density?: ThemeDensity
   bubbleShape?: ThemeBubbleShape
+  radiusStyle?: ThemeRadiusStyle
   composerStyle?: ThemeComposerStyle
   avatarShape?: ThemeAvatarShape
   avatarPosition?: ThemeAvatarPosition
@@ -87,6 +90,9 @@ export interface ThemeLayoutConfig {
   contactFilterStyle?: ThemeContactFilterStyle
   messageLayout?: ThemeMessageLayout
   avatarVisibility?: ThemeAvatarVisibility
+  navVisibility?: ThemePanelVisibility
+  sidebarVisibility?: ThemePanelVisibility
+  headerVisibility?: ThemePanelVisibility
   timestampStyle?: ThemeTimestampStyle
   dayDividerStyle?: ThemeDayDividerStyle
   chatWallpaper?: ThemeChatWallpaper
@@ -103,6 +109,7 @@ export const DEFAULT_THEME_LAYOUT: ResolvedThemeLayout = {
   timelineWidth: 'full',
   density: 'comfortable',
   bubbleShape: 'tail',
+  radiusStyle: 'default',
   composerStyle: 'floating',
   avatarShape: 'circle',
   avatarPosition: 'bottom',
@@ -113,6 +120,9 @@ export const DEFAULT_THEME_LAYOUT: ResolvedThemeLayout = {
   contactFilterStyle: 'tabs',
   messageLayout: 'split',
   avatarVisibility: 'both',
+  navVisibility: 'show',
+  sidebarVisibility: 'show',
+  headerVisibility: 'show',
   timestampStyle: 'inline',
   dayDividerStyle: 'line',
   chatWallpaper: 'none',

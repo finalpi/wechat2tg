@@ -18,11 +18,13 @@ export function ChatAppearance({
   onChange,
   error,
   themeSystem,
+  onOpenVisualEditor,
 }: {
   preferences: ChatPreferences
   onChange: (value: ChatPreferences) => void
   error: string
   themeSystem?: ThemeSystem
+  onOpenVisualEditor?: () => void
 }) {
   const {locale, setLocale, t} = useI18n()
   const [category, setCategory] = useState<ContactCategory | null>('person')
@@ -72,9 +74,16 @@ export function ChatAppearance({
       </Card>
       {themeSystem && (
         <Card className="rounded-[10px] border-border bg-card shadow-none">
-          <CardHeader>
-            <CardTitle>{t('主题插件与调色盘', 'Theme Plugins & Palette')}</CardTitle>
-            <CardDescription>{t('支持内置与自定义 JSON 主题插件，实时切换外观、画布材质、气泡风格与强调色。', 'Switch built-in or custom JSON theme plugins with live surfaces, bubbles, and accents.')}</CardDescription>
+          <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2">
+            <div className="flex flex-col gap-1">
+              <CardTitle>{t('主题与外观', 'Theme & Appearance')}</CardTitle>
+              <CardDescription>{t('切换内置主题、让 AI 生成主题，或进入聊天界面直接点选调整。', 'Switch themes, create with AI, or enter live click-to-edit mode on the chat screen.')}</CardDescription>
+            </div>
+            {onOpenVisualEditor && (
+              <Button type="button" size="sm" variant="secondary" className="h-8 shrink-0 rounded-[8px] px-3 text-xs" onClick={onOpenVisualEditor}>
+                {t('进入界面直改', 'Live Visual Edit')}
+              </Button>
+            )}
           </CardHeader>
           <CardContent>
             <ThemePaletteContent themeSystem={themeSystem} />

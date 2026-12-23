@@ -6,7 +6,7 @@ export default defineThemePlugin({
   order: 6,
   version: '1.0.0',
   author: 'builtin',
-  name: {zh: '柔彩粉黛', en: 'Soft Pastel'},
+  name: {zh: '柔彩', en: 'Pastel'},
   description: {
     zh: '顶部通栏导航、悬浮卡片分区与低眩光柔彩调色，温润舒适耐看。',
     en: 'Top navigation bar, floating card panes, and soothing low-glare pastel tones.',

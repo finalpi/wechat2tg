@@ -5,7 +5,7 @@ export default defineThemePlugin({
   order: 5,
   version: '1.0.0',
   author: 'builtin',
-  name: {zh: '极光磨砂', en: 'Aurora Glass'},
+  name: {zh: '磨砂', en: 'Glass'},
   description: {
     zh: '独立悬浮圆角卡片窗口、主题染色侧轨、毛玻璃通透层次与青翠渐变气泡。',
     en: 'Floating rounded card panels, tinted icon rail, frosted glass layers, and emerald gradient bubbles.',

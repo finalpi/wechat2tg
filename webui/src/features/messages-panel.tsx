@@ -4,7 +4,6 @@ import {BellOff, Info, PanelLeftClose, PanelLeftOpen, Pin, Star, Undo2, Upload} 
 import {
   CfAiSparkle as Sparkles,
   CfAlert as AlertCircle,
-  CfArt,
   CfArrowDown as ArrowDown,
   CfArrowLeft as ArrowLeft,
   CfBrandLogo,
@@ -1766,12 +1765,13 @@ export function MessagesPanel({
   const mobileBottomNav = (
     <nav
       aria-label={t('移动端导航', 'Mobile navigation')}
-      className="grid shrink-0 grid-cols-4 border-t border-border bg-sidebar px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:hidden"
+      className="flex shrink-0 items-center border-t border-border bg-sidebar px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:hidden"
     >
       <button
         type="button"
+        data-nav-item="chats"
         onClick={() => {onEnsureChatView?.(); setMomentsView(false); setView('chats')}}
-        className={cn('relative flex cursor-pointer select-none flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] transition-all duration-150 active:scale-95', !settingsOpen && !momentsView && view === 'chats' ? 'font-medium text-primary' : 'text-muted-foreground hover:text-foreground')}
+        className={cn('relative flex flex-1 cursor-pointer select-none flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] transition-all duration-150 active:scale-95', !settingsOpen && !momentsView && view === 'chats' ? 'font-medium text-primary' : 'text-muted-foreground hover:text-foreground')}
       >
         <span className="relative">
           <MessageSquare className="size-4" />
@@ -1785,24 +1785,27 @@ export function MessagesPanel({
       </button>
       <button
         type="button"
+        data-nav-item="directory"
         onClick={() => {onEnsureChatView?.(); setMomentsView(false); setView('directory')}}
-        className={cn('flex cursor-pointer select-none flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] transition-all duration-150 active:scale-95', !settingsOpen && !momentsView && view === 'directory' ? 'font-medium text-primary' : 'text-muted-foreground hover:text-foreground')}
+        className={cn('flex flex-1 cursor-pointer select-none flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] transition-all duration-150 active:scale-95', !settingsOpen && !momentsView && view === 'directory' ? 'font-medium text-primary' : 'text-muted-foreground hover:text-foreground')}
       >
         <Users className="size-4" />
         <span>{t('通讯录', 'Directory')}</span>
       </button>
       <button
         type="button"
+        data-nav-item="moments"
         onClick={() => {onEnsureChatView?.(); setMomentsView(true)}}
-        className={cn('flex cursor-pointer select-none flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] transition-all duration-150 active:scale-95', !settingsOpen && momentsView ? 'font-medium text-primary' : 'text-muted-foreground hover:text-foreground')}
+        className={cn('flex flex-1 cursor-pointer select-none flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] transition-all duration-150 active:scale-95', !settingsOpen && momentsView ? 'font-medium text-primary' : 'text-muted-foreground hover:text-foreground')}
       >
         <Compass className="size-4" />
         <span>{t('朋友圈', 'Moments')}</span>
       </button>
       <button
         type="button"
+        data-nav-item="settings"
         onClick={() => {setMomentsView(false); settingsOpen ? onEnsureChatView?.() : onManage?.()}}
-        className={cn('flex cursor-pointer select-none flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] transition-all duration-150 active:scale-95', settingsOpen ? 'font-medium text-primary' : 'text-muted-foreground hover:text-foreground')}
+        className={cn('flex flex-1 cursor-pointer select-none flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] transition-all duration-150 active:scale-95', settingsOpen ? 'font-medium text-primary' : 'text-muted-foreground hover:text-foreground')}
       >
         <Settings className="size-4" />
         <span>{t('设置', 'Settings')}</span>
@@ -1820,6 +1823,7 @@ export function MessagesPanel({
       <div className="flex items-center gap-3">
         <button
           type="button"
+          data-nav-item="account"
           onClick={() => !status?.demo && openAccountDialog('wechat')}
           className="relative flex size-8 cursor-pointer items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-opacity hover:opacity-90"
           title={status?.wechatOnline ? t('账号与连接管理', 'Accounts & Connections') : t('点击登录微信', 'Sign in to WeChat')}
@@ -1837,6 +1841,7 @@ export function MessagesPanel({
         <div className="flex items-center gap-1 rounded-lg bg-foreground/[0.04] p-0.5">
           <button
             type="button"
+            data-nav-item="chats"
             onClick={() => {onEnsureChatView?.(); setMomentsView(false); setView('chats'); if (focused) toggleFocus()}}
             className={cn(
               'relative flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors',
@@ -1855,6 +1860,7 @@ export function MessagesPanel({
           </button>
           <button
             type="button"
+            data-nav-item="directory"
             onClick={() => {onEnsureChatView?.(); setMomentsView(false); setView('directory'); if (focused) toggleFocus()}}
             className={cn(
               'flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors',
@@ -1868,6 +1874,7 @@ export function MessagesPanel({
           </button>
           <button
             type="button"
+            data-nav-item="moments"
             onClick={() => {onEnsureChatView?.(); setMomentsView(true)}}
             className={cn(
               'flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors',
@@ -1879,149 +1886,30 @@ export function MessagesPanel({
             <Compass className="size-3.5" />
             <span>{t('朋友圈', 'Moments')}</span>
           </button>
-          {onManage && (
-            <button
-              type="button"
-              onClick={() => {setMomentsView(false); settingsOpen ? onEnsureChatView?.() : onManage()}}
-              className={cn(
-                'flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors',
-                settingsOpen
-                  ? 'bg-background text-foreground shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              <Settings className="size-3.5" />
-              <span>{t('设置', 'Settings')}</span>
-            </button>
-          )}
         </div>
       </div>
       <div className="flex items-center gap-1">
-        {notifications && <NotificationSettingsDialog notifications={notifications} />}
-        <ThemeToggle
-          theme={theme}
-          onToggle={onToggleTheme}
-          variant="ghost"
-          size="icon"
-          iconClassName="size-4"
-          aria-label={t('切换主题', 'Toggle theme')}
-          className="size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-        />
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={t('主题与调色盘', 'Themes & Palette')}
-          title={t('主题与调色盘', 'Themes & Palette')}
-          onClick={() => setPaletteOpen(true)}
-          className="size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-        >
-          <CfArt className="size-4" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={t('退出登录', 'Sign out')}
-          title={t('退出登录', 'Sign out')}
-          onClick={handleLogout}
-          className="size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-destructive"
-        >
-          <LogOut className="size-4" />
-        </Button>
-      </div>
-    </header>
-  ) : null
-
-  const desktopSidebarFooter = isSidebarNav ? (
-    <div className="hidden shrink-0 items-center justify-between gap-1 border-t border-border/70 px-2.5 py-1.5 md:flex">
-      <div className="flex items-center gap-0.5">
-        <button
-          type="button"
-          onClick={() => !status?.demo && openAccountDialog('wechat')}
-          className="relative flex size-8 cursor-pointer items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-opacity hover:opacity-90"
-          title={status?.wechatOnline ? t('账号与连接管理', 'Accounts & Connections') : t('点击登录微信', 'Sign in to WeChat')}
-          aria-label={t('账号与连接管理', 'Accounts & Connections')}
-        >
-          <CfBrandLogo className="size-4" />
-          <span
-            aria-hidden="true"
-            className={cn(
-              'absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full ring-2 ring-sidebar',
-              connection === 'connected' && status?.wechatOnline ? 'bg-success' : 'bg-warning',
-            )}
+        {notifications && (
+          <span data-nav-item="notifications" className="inline-flex">
+            <NotificationSettingsDialog notifications={notifications} />
+          </span>
+        )}
+        <span data-nav-item="theme" className="inline-flex">
+          <ThemeToggle
+            theme={theme}
+            onToggle={onToggleTheme}
+            variant="ghost"
+            size="icon"
+            iconClassName="size-4"
+            aria-label={t('切换主题', 'Toggle theme')}
+            className="size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
           />
-        </button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={t('聊天列表', 'Chats')}
-          title={t('聊天', 'Chats')}
-          aria-pressed={!settingsOpen && !momentsView && view === 'chats'}
-          onClick={() => {onEnsureChatView?.(); setMomentsView(false); setView('chats'); if (focused) toggleFocus()}}
-          className={cn(
-            'relative size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground',
-            !settingsOpen && !momentsView && view === 'chats' && 'bg-primary/12 text-primary',
-          )}
-        >
-          <MessageSquare className="size-4" />
-          {totalUnread > 0 && (
-            <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-primary" />
-          )}
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={t('通讯录视图', 'Directory')}
-          title={t('通讯录', 'Directory')}
-          aria-pressed={!settingsOpen && !momentsView && view === 'directory'}
-          onClick={() => {onEnsureChatView?.(); setMomentsView(false); setView('directory'); if (focused) toggleFocus()}}
-          className={cn(
-            'size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground',
-            !settingsOpen && !momentsView && view === 'directory' && 'bg-primary/12 text-primary',
-          )}
-        >
-          <Users className="size-4" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={t('朋友圈', 'Moments')}
-          title={t('朋友圈', 'Moments')}
-          aria-pressed={!settingsOpen && momentsView}
-          onClick={() => {onEnsureChatView?.(); setMomentsView(true)}}
-          className={cn(
-            'size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground',
-            !settingsOpen && momentsView && 'bg-primary/12 text-primary',
-          )}
-        >
-          <Compass className="size-4" />
-        </Button>
-      </div>
-      <div className="flex items-center gap-0.5">
-        {notifications && <NotificationSettingsDialog notifications={notifications} />}
-        <ThemeToggle
-          theme={theme}
-          onToggle={onToggleTheme}
-          variant="ghost"
-          size="icon"
-          iconClassName="size-4"
-          aria-label={t('切换主题', 'Toggle theme')}
-          title={theme === 'dark' ? t('切换浅色主题', 'Switch to light mode') : t('切换深色主题', 'Switch to dark mode')}
-          className="size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-        />
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={t('主题与调色盘', 'Themes & Palette')}
-          title={t('主题与调色盘', 'Themes & Palette')}
-          onClick={() => setPaletteOpen(true)}
-          className="size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-        >
-          <CfArt className="size-4" />
-        </Button>
+        </span>
         {onManage && (
           <Button
             variant="ghost"
             size="icon"
+            data-nav-item="settings"
             aria-label={t('打开管理设置', 'Open settings')}
             aria-pressed={settingsOpen}
             title={t('设置', 'Settings')}
@@ -2037,6 +1925,7 @@ export function MessagesPanel({
         <Button
           variant="ghost"
           size="icon"
+          data-nav-item="logout"
           aria-label={t('退出登录', 'Sign out')}
           title={t('退出登录', 'Sign out')}
           onClick={handleLogout}
@@ -2044,6 +1933,136 @@ export function MessagesPanel({
         >
           <LogOut className="size-4" />
         </Button>
+      </div>
+    </header>
+  ) : null
+
+  const desktopSidebarFooter = isSidebarNav ? (
+    <div className="wx-sidebar-nav hidden shrink-0 flex-col gap-1.5 border-t border-border/70 px-2.5 py-2 md:flex">
+      {/* Group 1: Primary 3 views (Chats / Directory / Moments) */}
+      <div className="flex items-center gap-1 rounded-[9px] bg-foreground/[0.04] p-0.5">
+        <button
+          type="button"
+          data-nav-item="chats"
+          aria-label={t('聊天列表', 'Chats')}
+          title={t('聊天', 'Chats')}
+          aria-pressed={!settingsOpen && !momentsView && view === 'chats'}
+          onClick={() => {onEnsureChatView?.(); setMomentsView(false); setView('chats'); if (focused) toggleFocus()}}
+          className={cn(
+            'relative flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[7px] text-xs font-medium transition-colors',
+            !settingsOpen && !momentsView && view === 'chats'
+              ? 'bg-background text-foreground shadow-xs'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          <MessageSquare className="size-3.5" />
+          <span>{t('聊天', 'Chats')}</span>
+          {totalUnread > 0 && (
+            <span className="size-1.5 rounded-full bg-primary" />
+          )}
+        </button>
+        <button
+          type="button"
+          data-nav-item="directory"
+          aria-label={t('通讯录视图', 'Directory')}
+          title={t('通讯录', 'Directory')}
+          aria-pressed={!settingsOpen && !momentsView && view === 'directory'}
+          onClick={() => {onEnsureChatView?.(); setMomentsView(false); setView('directory'); if (focused) toggleFocus()}}
+          className={cn(
+            'flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[7px] text-xs font-medium transition-colors',
+            !settingsOpen && !momentsView && view === 'directory'
+              ? 'bg-background text-foreground shadow-xs'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          <Users className="size-3.5" />
+          <span>{t('通讯录', 'Contacts')}</span>
+        </button>
+        <button
+          type="button"
+          data-nav-item="moments"
+          aria-label={t('朋友圈', 'Moments')}
+          title={t('朋友圈', 'Moments')}
+          aria-pressed={!settingsOpen && momentsView}
+          onClick={() => {onEnsureChatView?.(); setMomentsView(true)}}
+          className={cn(
+            'flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[7px] text-xs font-medium transition-colors',
+            !settingsOpen && momentsView
+              ? 'bg-background text-foreground shadow-xs'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          <Compass className="size-3.5" />
+          <span>{t('朋友圈', 'Moments')}</span>
+        </button>
+      </div>
+
+      {/* Group 2: Account logo + 5 system utility icons (Notify / Theme / Palette / Settings / Logout) */}
+      <div className="flex items-center justify-between gap-1 pt-0.5">
+        <button
+          type="button"
+          data-nav-item="account"
+          onClick={() => !status?.demo && openAccountDialog('wechat')}
+          className="relative flex size-7 cursor-pointer items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-opacity hover:opacity-90"
+          title={status?.wechatOnline ? t('账号与连接管理', 'Accounts & Connections') : t('点击登录微信', 'Sign in to WeChat')}
+          aria-label={t('账号与连接管理', 'Accounts & Connections')}
+        >
+          <CfBrandLogo className="size-3.5" />
+          <span
+            aria-hidden="true"
+            className={cn(
+              'absolute -bottom-0.5 -right-0.5 size-2 rounded-full ring-2 ring-sidebar',
+              connection === 'connected' && status?.wechatOnline ? 'bg-success' : 'bg-warning',
+            )}
+          />
+        </button>
+        <div className="flex items-center gap-0.5">
+          {notifications && (
+            <span data-nav-item="notifications" className="inline-flex">
+              <NotificationSettingsDialog notifications={notifications} />
+            </span>
+          )}
+          <span data-nav-item="theme" className="inline-flex">
+            <ThemeToggle
+              theme={theme}
+              onToggle={onToggleTheme}
+              variant="ghost"
+              size="icon"
+              iconClassName="size-4"
+              aria-label={t('切换主题', 'Toggle theme')}
+              title={theme === 'dark' ? t('切换浅色主题', 'Switch to light mode') : t('切换深色主题', 'Switch to dark mode')}
+              className="size-7 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+            />
+          </span>
+          {onManage && (
+            <Button
+              variant="ghost"
+              size="icon"
+              data-nav-item="settings"
+              aria-label={t('打开管理设置', 'Open settings')}
+              aria-pressed={settingsOpen}
+              title={t('设置', 'Settings')}
+              onClick={() => {setMomentsView(false); settingsOpen ? onEnsureChatView?.() : onManage()}}
+              className={cn(
+                'size-7 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground',
+                settingsOpen && 'bg-primary/12 text-primary',
+              )}
+            >
+              <Settings className="size-4" />
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="icon"
+            data-nav-item="logout"
+            aria-label={t('退出登录', 'Sign out')}
+            title={t('退出登录', 'Sign out')}
+            onClick={handleLogout}
+            className="size-7 rounded-lg text-muted-foreground hover:bg-muted hover:text-destructive"
+          >
+            <LogOut className="size-4" />
+          </Button>
+        </div>
       </div>
     </div>
   ) : null
@@ -2077,16 +2096,6 @@ export function MessagesPanel({
         <Button
           variant="ghost"
           size="icon"
-          aria-label={t('主题与调色盘', 'Themes & Palette')}
-          title={t('主题与调色盘', 'Themes & Palette')}
-          onClick={() => setPaletteOpen(true)}
-          className="size-8 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-        >
-          <CfArt className="size-4" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
           aria-label={t('退出登录', 'Sign out')}
           title={t('退出登录', 'Sign out')}
           onClick={handleLogout}
@@ -2097,6 +2106,24 @@ export function MessagesPanel({
       </div>
     </div>
   ) : null
+
+  const contactsListRef = useRef<Contact[]>([])
+  contactsListRef.current = contacts
+  const openVisualEditor = useCallback(() => {
+    ensureChatRef.current?.()
+    setMomentsView(false)
+    setView('chats')
+    if (!activeRef.current) {
+      const first = contactsListRef.current.find(c => !isOfficialOrServiceContact(c)) || contactsListRef.current[0]
+      if (first) selectContact(first)
+    }
+    setPaletteOpen(true)
+  }, [selectContact])
+
+  useEffect(() => {
+    window.addEventListener('wx2tg:open-visual-editor', openVisualEditor)
+    return () => window.removeEventListener('wx2tg:open-visual-editor', openVisualEditor)
+  }, [openVisualEditor])
 
   return <div ref={root} className="wx-stage-root flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background" style={{'--chat-list-width':`${listWidth}px`} as CSSProperties}>
     {status?.demo && <Alert className="shrink-0 rounded-none border-x-0 border-t-0 py-2"><AlertDescription>{t('演示模式 · 示例数据预览。', 'Demo mode · Sample data preview.')}</AlertDescription></Alert>}
@@ -2109,7 +2136,7 @@ export function MessagesPanel({
       onSelectContact={contact => {ensureChatRef.current?.(); setMomentsView(false); selectContact(contact); setView('chats'); if (isOfficialOrServiceContact(contact) && preferences.foldOfficialAccounts) setChatFilter('official'); else if (chatFilter === 'official') setChatFilter('all')}}
       onSwitchView={next => {ensureChatRef.current?.(); setMomentsView(false); setView(next); if (focused) toggleFocus()}}
       onOpenSettings={onManage}
-      onOpenPalette={() => setPaletteOpen(true)}
+      onOpenPalette={openVisualEditor}
     />
     <ThemePaletteDialog themeSystem={themeSystem} open={paletteOpen} onOpenChange={setPaletteOpen} trigger={false} />
     <ContactContextMenu
@@ -2181,6 +2208,7 @@ export function MessagesPanel({
           <button
             type="button"
             data-rail-brand="true"
+            data-nav-item="account"
             onClick={() => !status?.demo && openAccountDialog('wechat')}
             className="relative flex size-11 cursor-pointer items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-opacity hover:opacity-90"
             title={status?.wechatOnline ? t('账号与连接管理', 'Accounts & Connections') : t('点击登录微信', 'Sign in to WeChat')}
@@ -2199,6 +2227,7 @@ export function MessagesPanel({
             <Button
               variant="ghost"
               size="icon"
+              data-nav-item="chats"
               aria-label={t('聊天列表', 'Chats')}
               title={t('聊天', 'Chats')}
               aria-pressed={!settingsOpen && !momentsView && view === 'chats'}
@@ -2218,6 +2247,7 @@ export function MessagesPanel({
             <Button
               variant="ghost"
               size="icon"
+              data-nav-item="directory"
               aria-label={t('通讯录视图', 'Directory')}
               title={t('通讯录', 'Directory')}
               aria-pressed={!settingsOpen && !momentsView && view === 'directory'}
@@ -2232,6 +2262,7 @@ export function MessagesPanel({
             <Button
               variant="ghost"
               size="icon"
+              data-nav-item="moments"
               aria-label={t('朋友圈', 'Moments')}
               title={t('朋友圈（含本地已保存）', 'Moments (including locally saved)')}
               aria-pressed={!settingsOpen && momentsView}
@@ -2246,22 +2277,28 @@ export function MessagesPanel({
           </div>
         </div>
         <div className="flex flex-col items-center gap-1.5">
-          {notifications && <NotificationSettingsDialog notifications={notifications} rail />}
-          <ThemeToggle
-            theme={theme}
-            onToggle={onToggleTheme}
-            variant="ghost"
-            size="icon"
-            iconClassName="size-[19px]"
-            aria-label={t('侧栏切换主题', 'Toggle theme')}
-            title={theme === 'dark' ? t('切换浅色主题', 'Switch to light mode') : t('切换深色主题', 'Switch to dark mode')}
-            className="size-10 rounded-[12px] text-muted-foreground hover:bg-muted hover:text-foreground"
-          />
-          <ThemePaletteDialog themeSystem={themeSystem} />
+          {notifications && (
+            <span data-nav-item="notifications" className="inline-flex">
+              <NotificationSettingsDialog notifications={notifications} rail />
+            </span>
+          )}
+          <span data-nav-item="theme" className="inline-flex">
+            <ThemeToggle
+              theme={theme}
+              onToggle={onToggleTheme}
+              variant="ghost"
+              size="icon"
+              iconClassName="size-[19px]"
+              aria-label={t('侧栏切换主题', 'Toggle theme')}
+              title={theme === 'dark' ? t('切换浅色主题', 'Switch to light mode') : t('切换深色主题', 'Switch to dark mode')}
+              className="size-10 rounded-[12px] text-muted-foreground hover:bg-muted hover:text-foreground"
+            />
+          </span>
           {onManage && (
             <Button
               variant="ghost"
               size="icon"
+              data-nav-item="settings"
               aria-label={t('打开管理设置', 'Open settings')}
               aria-pressed={settingsOpen}
               title={t('设置', 'Settings')}
@@ -2277,6 +2314,7 @@ export function MessagesPanel({
           <Button
             variant="ghost"
             size="icon"
+            data-nav-item="logout"
             aria-label={t('侧栏退出', 'Sign out')}
             title={t('退出登录', 'Sign out')}
             onClick={handleLogout}
@@ -2417,6 +2455,7 @@ export function MessagesPanel({
                       key={value}
                       type="button"
                       role="tab"
+                      data-filter-tab={value}
                       aria-selected={activeTab}
                       onClick={() => setChatFilter(value)}
                       className={cn(
@@ -2444,6 +2483,7 @@ export function MessagesPanel({
                     <TabsTrigger
                       key={value}
                       value={value}
+                      data-filter-tab={value}
                       className="relative h-7 flex-1 whitespace-nowrap rounded-none bg-transparent px-1 text-[12px] font-medium text-muted-foreground shadow-none outline-none transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-0 focus-visible:ring-offset-0 data-[state=active]:bg-transparent data-[state=active]:font-semibold data-[state=active]:text-primary data-[state=active]:shadow-none after:absolute after:inset-x-2 after:bottom-0 after:h-[2px] after:rounded-full after:bg-transparent data-[state=active]:after:bg-primary"
                     >
                       {label}

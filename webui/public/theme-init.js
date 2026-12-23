@@ -34,6 +34,7 @@
               timelineWidth: 'data-layout-timeline',
               density: 'data-layout-density',
               bubbleShape: 'data-layout-bubble',
+              radiusStyle: 'data-layout-radius',
               composerStyle: 'data-layout-composer',
               avatarShape: 'data-layout-avatar',
               avatarPosition: 'data-layout-avatar-pos',
@@ -44,6 +45,9 @@
               contactFilterStyle: 'data-layout-contact-filter',
               messageLayout: 'data-layout-message',
               avatarVisibility: 'data-layout-avatar-vis',
+              navVisibility: 'data-layout-nav-vis',
+              sidebarVisibility: 'data-layout-sidebar-vis',
+              headerVisibility: 'data-layout-header-vis',
               timestampStyle: 'data-layout-timestamp',
               dayDividerStyle: 'data-layout-divider',
               chatWallpaper: 'data-layout-wallpaper'
@@ -71,6 +75,31 @@
       } catch (e) {}
     }
     root.setAttribute('data-bubble-style', contrastMode);
+
+    try {
+      var hiddenNavRaw = localStorage.getItem('webui-hidden-nav-items');
+      if (hiddenNavRaw) {
+        var hiddenNav = JSON.parse(hiddenNavRaw);
+        if (Array.isArray(hiddenNav)) {
+          for (var h = 0; h < hiddenNav.length; h++) {
+            if (typeof hiddenNav[h] === 'string' && /^[a-z]+$/.test(hiddenNav[h])) {
+              root.setAttribute('data-hide-nav-' + hiddenNav[h], 'true');
+            }
+          }
+        }
+      }
+      var hiddenFilterRaw = localStorage.getItem('webui-hidden-filter-tabs');
+      if (hiddenFilterRaw) {
+        var hiddenFilters = JSON.parse(hiddenFilterRaw);
+        if (Array.isArray(hiddenFilters)) {
+          for (var f = 0; f < hiddenFilters.length; f++) {
+            if (typeof hiddenFilters[f] === 'string' && /^[a-z]+$/.test(hiddenFilters[f])) {
+              root.setAttribute('data-hide-filter-' + hiddenFilters[f], 'true');
+            }
+          }
+        }
+      }
+    } catch (e) {}
 
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {

@@ -5,7 +5,7 @@ export default defineThemePlugin({
   order: 3,
   version: '1.0.0',
   author: 'builtin',
-  name: {zh: '极简留白', en: 'Minimal Air'},
+  name: {zh: '极简', en: 'Minimal'},
   description: {
     zh: '两栏融合侧栏、精简联系人清单、隐藏己方头像与居中专注阅读流。',
     en: 'Two-column merged sidebar, clean contact rows, hidden self avatar, and centered reading flow.',

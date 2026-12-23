@@ -390,7 +390,18 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       )
     }
     if (active === 'chat-appearance') {
-      return <ChatAppearance preferences={chatPreferences.preferences} onChange={chatPreferences.update} error={chatPreferences.error} themeSystem={themeSystem} />
+      return (
+        <ChatAppearance
+          preferences={chatPreferences.preferences}
+          onChange={chatPreferences.update}
+          error={chatPreferences.error}
+          themeSystem={themeSystem}
+          onOpenVisualEditor={() => {
+            navigate(true)
+            requestAnimationFrame(() => window.dispatchEvent(new CustomEvent('wx2tg:open-visual-editor')))
+          }}
+        />
+      )
     }
     if (snapshot.demo && ['automation', 'mcp'].includes(active)) {
       return <Alert><AlertDescription>{t('演示模式下不可用。', 'Unavailable in demo mode.')}</AlertDescription></Alert>
