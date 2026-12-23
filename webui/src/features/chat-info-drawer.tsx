@@ -304,7 +304,7 @@ export function ChatInfoDrawer({
   return (
     <aside
       aria-label={t('会话信息抽屉', 'Chat info drawer')}
-      className="hidden w-80 shrink-0 flex-col border-l border-border bg-background lg:flex"
+      className="wx-info-drawer hidden w-80 shrink-0 flex-col border-l border-border bg-background lg:flex"
     >
       <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
         <span className="truncate text-sm font-semibold text-foreground">

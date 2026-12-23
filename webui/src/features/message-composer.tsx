@@ -170,6 +170,19 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
   const composing = useRef(false)
   const dismissedMention = useRef('')
   const composer = useRef<HTMLDivElement>(null)
+  // Dismiss floating composer popovers (emoji / slash suggestions / @mentions) when clicking outside the composer.
+  useEffect(() => {
+    if (!showEmoji && !showMembers && slashDismissed) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null
+      if (target && composer.current?.contains(target)) return
+      setShowEmoji(false)
+      setShowMembers(false)
+      setSlashDismissed(true)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => document.removeEventListener('pointerdown', onPointerDown)
+  }, [showEmoji, showMembers, slashDismissed])
   const listId = useId()
   const input = useRef<HTMLInputElement>(null)
   const textarea = useRef<MessageEditorHandle>(null)
@@ -1014,6 +1027,8 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     />
   )
 
+  const emojiAlign: 'left' | 'right' = composerStyle === 'bar' && !halfScreen ? 'right' : 'left'
+
   return <div ref={composer} className="wx-composer-shell relative shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 md:px-5 md:pb-4">
     <MomentsDialog
       open={momentsOpen}
@@ -1023,91 +1038,101 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       initialScope={momentsScope}
       onAuthError={onAuthError}
     />
-    {slashDock && (
-      <SlashCommandDock
-        state={slashDock}
-        isGroup={contact.kind === 'group'}
-        online={online}
-        onClose={closeSlashDock}
-        onFillInput={text => {
-          setBody(text)
-          setInlineMentions([])
-          setSlashDismissed(true)
-          selection.current = {start: text.length, end: text.length}
-          requestAnimationFrame(() => {
-            textarea.current?.focus()
-            textarea.current?.setSelectionRange(text.length, text.length)
-          })
-        }}
-        onDirectSend={text => void sendDirectText(text)}
-        onRunAi={(prompt, limit, opts) => void runAiReply(prompt, limit, opts)}
-        onRunCommandSpec={chooseSlashCommand}
-        onOpenSettings={onOpenSettings}
-      />
-    )}
-    {showEmoji && <EmojiPicker onClose={() => {setShowEmoji(false); textarea.current?.focus()}} onPick={text => {insertText(text); setShowEmoji(false)}} />}
-    {showSlashMenu && slashOptions && (
-      <div className="absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-96 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-[10px] border border-border bg-popover text-popover-foreground shadow-sm md:left-5" aria-label={t('快捷指令候选', 'Slash command suggestions')}>
-        <header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
-          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-            <Terminal className="size-3.5 text-primary" /> {t('快捷指令（无需 Telegram）', 'Slash Commands (No Telegram needed)')}
-          </span>
-          <Button variant="ghost" size="icon" className="size-6 rounded-[6px]" aria-label={t('关闭指令菜单', 'Close command menu')} onClick={() => setSlashDismissed(true)}>
-            <X className="size-3.5" />
-          </Button>
-        </header>
-        <div role="listbox" aria-label={t('快捷指令', 'Slash commands')} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
-          {slashOptions.map((cmd, index) => (
-            <button
-              key={cmd.name}
-              type="button"
-              role="option"
-              aria-selected={activeSlash === index}
-              onPointerDown={event => event.preventDefault()}
-              onMouseEnter={() => setActiveSlash(index)}
-              onClick={() => chooseSlashCommand(cmd)}
-              className={`flex w-full items-start justify-between gap-2 rounded-[6px] px-2.5 py-2 text-left outline-none transition-colors ${activeSlash === index ? 'bg-primary/12 text-foreground' : 'hover:bg-accent/70'}`}
-            >
-              <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1.5">
-                  <code className="text-xs font-semibold text-primary">/{cmd.name}</code>
-                  <span className="truncate text-[11px] text-muted-foreground/80">{slashCommandSyntax(cmd).replace(`/${cmd.name}`, '').trim()}</span>
-                </span>
-                <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">{slashCommandDescription(cmd)}</span>
-              </span>
-              {cmd.instant && (
-                <span className="shrink-0 rounded-[4px] bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">{t('直达', 'Instant')}</span>
-              )}
-            </button>
-          ))}
-        </div>
-        <p className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter / Tab 确认 · Esc 关闭', '↑ ↓ Select · Enter / Tab Confirm · Esc Close')}</p>
-      </div>
-    )}
-    {showMembers && <div className="wx-pop-in absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-[10px] border border-border bg-popover text-popover-foreground shadow-sm md:left-5" aria-label={t('群成员候选', 'Group member suggestions')}>
-      <header className="flex items-center gap-2 border-b border-border px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? t('搜索“{q}”', 'Searching "{q}"', {q: memberQuery}) : t('选择要 @ 的成员', 'Select member to mention')}</span><Button variant="ghost" size="icon" className="size-7 rounded-[6px]" aria-label={t('关闭成员候选', 'Close member list')} onClick={closeMembers}><X className="size-3.5" /></Button></header>
-      <div id={listId} role="listbox" aria-label={t('群成员', 'Group members')} aria-busy={membersBusy} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
-        {memberOptions.map((member, index) => <button key={member.wxId} id={`${listId}-${index}`} type="button" role="option" aria-selected={activeMember === index}
-          onPointerDown={event => event.preventDefault()} onMouseEnter={() => setActiveMember(index)} onClick={() => chooseMember(member)}
-          className={`flex w-full items-center gap-2.5 rounded-[6px] px-2.5 py-1.5 text-left outline-none transition-colors ${activeMember === index ? 'bg-primary/12 text-foreground' : 'hover:bg-accent/70'}`}>
-          {member.wxId === 'notify@all' ? <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary/12 text-primary"><AtSign className="size-3.5" /></span>
-            : <ContactAvatar token={token} wxId={member.wxId} name={member.displayName || member.name} available={member.hasAvatar} roomId={contact.wxId} className="size-7 rounded-full" />}
-          <span className="min-w-0"><span className="block truncate text-sm">{member.wxId === 'notify@all' ? t('所有人', 'Everyone') : (member.displayName || member.name || member.wxId)}</span><span className="block truncate text-[11px] text-muted-foreground">{member.wxId === 'notify@all' ? t('提醒群内所有成员', 'Notify all group members') : member.wxId}</span></span>
-        </button>)}
-        {membersBusy && <div role="status" className="flex items-center gap-2 px-3 py-3 text-xs text-muted-foreground"><Spinner />{t('搜索成员中…', 'Searching members…')}</div>}
-        {memberError && <span role="alert" className="block p-3 text-sm text-destructive">{memberError}</span>}
-        {!membersBusy && !memberError && !memberOptions.length && <span className="block p-3 text-sm text-muted-foreground">{t('未找到群成员。', 'No group members found.')}</span>}
-        {hasMoreMembers && <Button variant="ghost" size="sm" disabled={membersBusy} onPointerDown={event => event.preventDefault()} onClick={moreMembers}>{t('更多成员', 'Load more')}</Button>}
-      </div>
-      <p className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter 确认 · Esc 关闭', '↑ ↓ Select · Enter Confirm · Esc Close')}</p>
-    </div>}
 
-    {/* Pluggable composer shell (floating | bar | panel | card) */}
-    <div className="wx-composer-inner flex w-full flex-col gap-2">
-      {!online && <Alert><AlertDescription>{offlineReason || t('微信未连接，暂时无法发送。', 'WeChat is offline. Unable to send right now.')}</AlertDescription></Alert>}
+    {/* Pluggable composer inner container (holds popovers & banners so everything aligns in both full and centered layouts) */}
+    <div className="wx-composer-inner relative flex w-full flex-col gap-2">
+      {showEmoji && (
+        <EmojiPicker
+          align={emojiAlign}
+          onClose={() => {setShowEmoji(false); textarea.current?.focus()}}
+          onPick={text => {insertText(text); setShowEmoji(false)}}
+        />
+      )}
+      {showSlashMenu && slashOptions && (
+        <div className="wx-pop-in wx-popover-surface absolute bottom-full left-2 z-20 mb-2 flex max-h-72 w-96 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-[12px] border border-border bg-popover text-popover-foreground shadow-lg md:left-3" aria-label={t('快捷指令候选', 'Slash command suggestions')}>
+          <header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <Terminal className="size-3.5 text-primary" /> {t('快捷指令（无需 Telegram）', 'Slash Commands (No Telegram needed)')}
+            </span>
+            <Button variant="ghost" size="icon" className="size-6 rounded-[6px]" aria-label={t('关闭指令菜单', 'Close command menu')} onClick={() => setSlashDismissed(true)}>
+              <X className="size-3.5" />
+            </Button>
+          </header>
+          <div role="listbox" aria-label={t('快捷指令', 'Slash commands')} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
+            {slashOptions.map((cmd, index) => (
+              <button
+                key={cmd.name}
+                type="button"
+                role="option"
+                aria-selected={activeSlash === index}
+                onPointerDown={event => event.preventDefault()}
+                onMouseEnter={() => setActiveSlash(index)}
+                onClick={() => chooseSlashCommand(cmd)}
+                className={`flex w-full items-start justify-between gap-2 rounded-[6px] px-2.5 py-2 text-left outline-none transition-colors ${activeSlash === index ? 'bg-primary/12 text-foreground' : 'hover:bg-accent/70'}`}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5">
+                    <code className="text-xs font-semibold text-primary">/{cmd.name}</code>
+                    <span className="truncate text-[11px] text-muted-foreground/80">{slashCommandSyntax(cmd).replace(`/${cmd.name}`, '').trim()}</span>
+                  </span>
+                  <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">{slashCommandDescription(cmd)}</span>
+                </span>
+                {cmd.instant && (
+                  <span className="shrink-0 rounded-[4px] bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">{t('直达', 'Instant')}</span>
+                )}
+              </button>
+            ))}
+          </div>
+          <p className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter / Tab 确认 · Esc 关闭', '↑ ↓ Select · Enter / Tab Confirm · Esc Close')}</p>
+        </div>
+      )}
+      {showMembers && <div className="wx-pop-in wx-popover-surface absolute bottom-full left-2 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-[12px] border border-border bg-popover text-popover-foreground shadow-lg md:left-3" aria-label={t('群成员候选', 'Group member suggestions')}>
+        <header className="flex items-center gap-2 border-b border-border px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? t('搜索“{q}”', 'Searching "{q}"', {q: memberQuery}) : t('选择要 @ 的成员', 'Select member to mention')}</span><Button variant="ghost" size="icon" className="size-7 rounded-[6px]" aria-label={t('关闭成员候选', 'Close member list')} onClick={closeMembers}><X className="size-3.5" /></Button></header>
+        <div id={listId} role="listbox" aria-label={t('群成员', 'Group members')} aria-busy={membersBusy} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
+          {memberOptions.map((member, index) => <button key={member.wxId} id={`${listId}-${index}`} type="button" role="option" aria-selected={activeMember === index}
+            onPointerDown={event => event.preventDefault()} onMouseEnter={() => setActiveMember(index)} onClick={() => chooseMember(member)}
+            className={`flex w-full items-center gap-2.5 rounded-[6px] px-2.5 py-1.5 text-left outline-none transition-colors ${activeMember === index ? 'bg-primary/12 text-foreground' : 'hover:bg-accent/70'}`}>
+            {member.wxId === 'notify@all' ? <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary/12 text-primary"><AtSign className="size-3.5" /></span>
+              : <ContactAvatar token={token} wxId={member.wxId} name={member.displayName || member.name} available={member.hasAvatar} roomId={contact.wxId} className="size-7 rounded-full" />}
+            <span className="min-w-0"><span className="block truncate text-sm">{member.wxId === 'notify@all' ? t('所有人', 'Everyone') : (member.displayName || member.name || member.wxId)}</span><span className="block truncate text-[11px] text-muted-foreground">{member.wxId === 'notify@all' ? t('提醒群内所有成员', 'Notify all group members') : member.wxId}</span></span>
+          </button>)}
+          {membersBusy && <div role="status" className="flex items-center gap-2 px-3 py-3 text-xs text-muted-foreground"><Spinner />{t('搜索成员中…', 'Searching members…')}</div>}
+          {memberError && <span role="alert" className="block p-3 text-sm text-destructive">{memberError}</span>}
+          {!membersBusy && !memberError && !memberOptions.length && <span className="block p-3 text-sm text-muted-foreground">{t('未找到群成员。', 'No group members found.')}</span>}
+          {hasMoreMembers && <Button variant="ghost" size="sm" disabled={membersBusy} onPointerDown={event => event.preventDefault()} onClick={moreMembers}>{t('更多成员', 'Load more')}</Button>}
+        </div>
+        <p className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter 确认 · Esc 关闭', '↑ ↓ Select · Enter Confirm · Esc Close')}</p>
+      </div>}
+
+      {slashDock && (
+        <div className="wx-composer-meta">
+          <SlashCommandDock
+            state={slashDock}
+            isGroup={contact.kind === 'group'}
+            online={online}
+            onClose={closeSlashDock}
+            onFillInput={text => {
+              setBody(text)
+              setInlineMentions([])
+              setSlashDismissed(true)
+              selection.current = {start: text.length, end: text.length}
+              requestAnimationFrame(() => {
+                textarea.current?.focus()
+                textarea.current?.setSelectionRange(text.length, text.length)
+              })
+            }}
+            onDirectSend={text => void sendDirectText(text)}
+            onRunAi={(prompt, limit, opts) => void runAiReply(prompt, limit, opts)}
+            onRunCommandSpec={chooseSlashCommand}
+            onOpenSettings={onOpenSettings}
+          />
+        </div>
+      )}
+
+      {!online && <div className="wx-composer-meta"><Alert><AlertDescription>{offlineReason || t('微信未连接，暂时无法发送。', 'WeChat is offline. Unable to send right now.')}</AlertDescription></Alert></div>}
 
       {quote && (
-        <div className="wx-pop-in flex min-w-0 max-w-full items-center justify-between gap-2 rounded-[10px] border border-border bg-[var(--cf-message-bg)] py-1.5 pl-3 pr-1.5 text-xs text-muted-foreground">
+        <div className="wx-composer-meta wx-pop-in flex min-w-0 max-w-full items-center justify-between gap-2 rounded-[10px] border border-border bg-[var(--cf-message-bg)] py-1.5 pl-3 pr-1.5 text-xs text-muted-foreground">
           <span className="min-w-0 truncate border-l-2 border-primary/60 pl-2">
             <span className="font-medium text-foreground/85">{quote.senderDisplayName || quote.senderName || t('引用', 'Quote')}{t('：', ': ')}</span>
             {quote.body || `[${quote.type}]`}
@@ -1116,11 +1141,11 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         </div>
       )}
 
-      {(all || selected.length > 0) && <div className="flex flex-wrap gap-1.5">
+      {(all || selected.length > 0) && <div className="wx-composer-meta flex flex-wrap gap-1.5">
         {all ? <Button size="sm" variant="secondary" className="h-6 rounded-full px-2.5 text-xs" disabled={locked} onClick={() => setAll(false)}>{t('@所有人', '@Everyone')} <X className="size-3" /></Button>
           : selected.map(member => <Button key={member.wxId} size="sm" variant="secondary" className="h-6 rounded-full px-2.5 text-xs" disabled={locked} onClick={() => setSelected(rows => rows.filter(row => row.wxId !== member.wxId))}>@{member.displayName || member.name} <X className="size-3" /></Button>)}
       </div>}
-      {hasFiles && <div className="flex flex-col gap-2">
+      {hasFiles && <div className="wx-composer-meta flex flex-col gap-2">
         <div className="flex max-h-48 flex-col gap-1.5 overflow-y-auto pr-0.5">
           {files.map((item, idx) => {
             const st = fileProgress[idx]
@@ -1171,11 +1196,11 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           </div>
         )}
       </div>}
-      {error && <Alert variant="destructive"><AlertDescription>{error}{pending && t(' 重试会使用同一请求，不会重新提交已受理的部分。', ' Retrying reuses the same request ID and will not duplicate accepted parts.')}</AlertDescription></Alert>}
-      {pending && <Button variant="outline" size="sm" className="self-start rounded-[6px]" disabled={busy} onClick={() => {if (window.confirm(t('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？', 'Some parts may already be sent. Abandoning and resending may cause duplicates. Abandon anyway?'))) {attempt.current = null; draft.attempt = null; setFileProgress({}); setPending(false); setError('')}}}>{t('放弃重试', 'Abandon Retry')}</Button>}
+      {error && <div className="wx-composer-meta"><Alert variant="destructive"><AlertDescription>{error}{pending && t(' 重试会使用同一请求，不会重新提交已受理的部分。', ' Retrying reuses the same request ID and will not duplicate accepted parts.')}</AlertDescription></Alert></div>}
+      {pending && <div className="wx-composer-meta"><Button variant="outline" size="sm" className="self-start rounded-[6px]" disabled={busy} onClick={() => {if (window.confirm(t('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？', 'Some parts may already be sent. Abandoning and resending may cause duplicates. Abandon anyway?'))) {attempt.current = null; draft.attempt = null; setFileProgress({}); setPending(false); setError('')}}}>{t('放弃重试', 'Abandon Retry')}</Button></div>}
 
       {parsedDraftSlash && !showSlashMenu && (
-        <div className="wx-pop-in flex items-center justify-between gap-2 rounded-[6px] border border-primary/25 bg-primary/8 px-2.5 py-1 text-[11px] text-muted-foreground">
+        <div className="wx-composer-meta wx-pop-in flex items-center justify-between gap-2 rounded-[6px] border border-primary/25 bg-primary/8 px-2.5 py-1 text-[11px] text-muted-foreground">
           <span className="min-w-0 truncate">
             <code className="mr-1.5 font-semibold text-primary">/{parsedDraftSlash.spec.name}</code>
             <span>{slashCommandSyntax(parsedDraftSlash.spec)}</span>
@@ -1184,7 +1209,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         </div>
       )}
       {((busy && sendSummary) || body.length > 3600) && (
-        <div className="flex items-center justify-between gap-2 px-1">
+        <div className="wx-composer-meta flex items-center justify-between gap-2 px-1">
           {busy && sendSummary ? (
             <span role="status" className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
               <Spinner className="size-3 shrink-0" />
@@ -1205,7 +1230,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
 
           <div className="flex shrink-0 items-center justify-between gap-2 px-2 py-1.5">
             <div className="flex items-center gap-0.5">
-              <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'WeChat emoji')} title={t('微信表情', 'WeChat emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
+              <Button variant="ghost" size="icon" className={cn('size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground', showEmoji && 'bg-primary/12 text-primary')} aria-label={t('微信表情', 'WeChat emoji')} title={t('微信表情', 'WeChat emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
                 <Smile className="size-[18px]" />
               </Button>
               <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={attachDisabled} onClick={() => input.current?.click()}>
@@ -1236,10 +1261,10 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         </div>
       ) : composerStyle === 'panel' ? (
         /* Desktop Multi-line Panel Composer (classic WeChat Desktop style: top toolbar, roomy textarea, bottom-right Send) */
-        <div className="wx-composer-panel flex w-full flex-col border-t border-border bg-[var(--cf-composer-bg,var(--cf-bg-elevated))] px-3 pt-1.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] md:px-4 md:pb-3">
+        <div className="wx-composer-panel flex w-full flex-col bg-[var(--cf-composer-bg,var(--cf-bg-elevated))] px-3 pt-1.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] md:px-4 md:pb-3">
           <div className="flex items-center justify-between gap-1 pb-1">
             <div className="flex items-center gap-0.5">
-              <Button variant="ghost" size="icon" className="size-8 rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'Emoji')} title={t('表情', 'Emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
+              <Button variant="ghost" size="icon" className={cn('size-8 rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground', showEmoji && 'bg-primary/12 text-primary')} aria-label={t('微信表情', 'Emoji')} title={t('表情', 'Emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
                 <Smile className="size-[18px]" />
               </Button>
               <Button variant="ghost" size="icon" className="size-8 rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片', 'Send files or images')} disabled={attachDisabled} onClick={() => input.current?.click()}>
@@ -1289,7 +1314,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         </div>
       ) : composerStyle === 'bar' ? (
         /* Flush Classic IM Bottom Bar (Telegram Desktop style: left paperclip, borderless input, right emoji/AI + circular send) */
-        <div className="wx-composer-bar flex w-full items-end gap-1.5 border-t border-border bg-[var(--cf-composer-bg,var(--cf-bg-elevated))] px-2.5 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-4">
+        <div className="wx-composer-bar flex w-full items-end gap-1.5 bg-[var(--cf-composer-bg,var(--cf-bg-elevated))] px-2.5 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-4">
           <Button variant="ghost" size="icon" className="size-9 shrink-0 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images')} disabled={attachDisabled} onClick={() => input.current?.click()}>
             <Paperclip className="size-[19px]" />
           </Button>
@@ -1298,7 +1323,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
             {busy && <Spinner className="mx-1 size-3.5 text-muted-foreground" />}
-            <Button variant="ghost" size="icon" className="size-9 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'Emoji')} title={t('表情（输入 / 呼出指令）', 'Emoji (type / for commands)')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
+            <Button variant="ghost" size="icon" className={cn('size-9 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground', showEmoji && 'bg-primary/12 text-primary')} aria-label={t('微信表情', 'Emoji')} title={t('表情（输入 / 呼出指令）', 'Emoji (type / for commands)')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
               <Smile className="size-[19px]" />
             </Button>
             <Button variant="ghost" size="icon" className="size-9 rounded-full text-muted-foreground hover:bg-muted hover:text-primary" aria-label={t('AI 回复建议', 'AI reply suggestions')} title={t('AI 回复建议（/ai）', 'AI reply suggestions (/ai)')} disabled={locked} onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}>
@@ -1333,7 +1358,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           </div>
           <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/55 pt-1.5">
             <div className="flex items-center gap-0.5">
-              <Button variant="ghost" size="icon" className="size-7 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'Emoji')} title={t('表情', 'Emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
+              <Button variant="ghost" size="icon" className={cn('size-7 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground', showEmoji && 'bg-primary/12 text-primary')} aria-label={t('微信表情', 'Emoji')} title={t('表情', 'Emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
                 <Smile className="size-[16px]" />
               </Button>
               <Button variant="ghost" size="icon" className="size-7 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('附件', 'Attach files')} disabled={attachDisabled} onClick={() => input.current?.click()}>
@@ -1376,7 +1401,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
             <Button
               variant="ghost"
               size="icon"
-              className="size-8 shrink-0 self-end rounded-full text-foreground/80 hover:bg-muted hover:text-foreground"
+              className={cn('size-8 shrink-0 self-end rounded-full text-foreground/80 hover:bg-muted hover:text-foreground', showEmoji && 'bg-primary/12 text-primary')}
               aria-label={t('微信表情', 'WeChat emoji')}
               title={t('微信表情（输入 / 可呼出快捷指令）', 'WeChat emoji (type / for commands)')}
               aria-expanded={showEmoji}

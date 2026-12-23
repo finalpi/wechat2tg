@@ -157,7 +157,7 @@ export function SlashCommandDock({
     <div
       role="region"
       aria-label={t('快捷指令结果', 'Slash command result')}
-      className="mx-auto mb-2 flex w-full max-w-4xl flex-col overflow-hidden rounded-[10px] border border-border bg-popover shadow-sm"
+      className="wx-pop-in wx-popover-surface mx-auto mb-2 flex w-full max-w-4xl flex-col overflow-hidden rounded-[12px] border border-border bg-popover shadow-md"
     >
       {/* Header bar */}
       <div className="flex items-center justify-between gap-2 border-b border-border bg-sidebar px-3 py-2">
