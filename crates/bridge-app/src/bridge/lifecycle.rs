@@ -135,9 +135,9 @@ impl Bridge {
             .language
             .starts_with("en");
         let online_html = if en {
-            "🟢 <b>Service reconnected</b> · WeChat &amp; Telegram online"
+            "Service reconnected, WeChat &amp; Telegram online"
         } else {
-            "🟢 <b>服务已重新上线</b> · 微信与 Telegram 已恢复连接"
+            "服务已重新上线，微信与 Telegram 已恢复连接"
         };
         let compat = self.compatible_display(owner).await || !self.cfg.rich_messages_enabled;
         if let Err(err) = self
