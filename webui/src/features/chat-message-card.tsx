@@ -30,6 +30,24 @@ function BubbleTail({outgoing}: {outgoing: boolean}) {
   )
 }
 
+/** Classic WeChat Desktop sharp top-side triangular bubble pointer pointing toward the top-aligned avatar. */
+function BubblePointer({outgoing}: {outgoing: boolean}) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 7 12"
+      fill="none"
+      className={cn(
+        'wx-bubble-pointer pointer-events-none absolute top-[11px] h-[12px] w-[7px]',
+        outgoing ? '-right-[6px] -scale-x-100' : '-left-[6px]',
+      )}
+    >
+      <path className="wx-bubble-tail-fill" d="M 7 0 L 1 6 L 7 12 Z" />
+      <path className="wx-bubble-tail-stroke" d="M 7 0.5 L 1 6 L 7 11.5" strokeWidth="1" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
 /** Campfire flat neutral message block with Telegram-style bottom-right timestamps:
  *  - Text bubbles: timestamp flows inline at bottom-right of the last line (zero wasted top line)
  *  - Frameless media (images/videos/stickers): dark translucent pill tucked in bottom-right corner
@@ -165,6 +183,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                       </span>
                     )}
                     {!frameless && last && <BubbleTail outgoing={outgoing} />}
+                    {!frameless && first && <BubblePointer outgoing={outgoing} />}
                     {frameless && timestamp && (
                       <span className="pointer-events-none absolute right-2 bottom-2 z-10 rounded-full bg-black/55 px-1.5 py-0.5 text-[10.5px] leading-none font-medium tabular-nums text-white/95 backdrop-blur-[2px] select-none">
                         {timestamp}

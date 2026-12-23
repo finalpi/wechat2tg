@@ -142,10 +142,15 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Live compact chat preview reflecting active plugin, layout, mode, surface, bubble style & accent */}
+      {/* Live compact chat preview reflecting active plugin, layout, bubble pointer/tail, wallpaper & accent */}
       <div
         className="flex flex-col gap-1.5 overflow-hidden rounded-[12px] border border-border px-4 py-3"
-        style={{background: layout.chrome === 'frosted' ? 'var(--cf-ambient-bg, var(--cf-bg-canvas))' : 'var(--cf-bg-canvas)'}}
+        style={{
+          background:
+            layout.chrome === 'frosted' || layout.chatWallpaper === 'aurora'
+              ? 'var(--cf-ambient-bg, var(--cf-bg-canvas))'
+              : 'var(--cf-bg-canvas)',
+        }}
       >
         <div className="flex items-end justify-start gap-1.5">
           <div className="chat-bubble relative max-w-[82%] rounded-[var(--cf-bubble-radius,18px)] rounded-bl-[var(--cf-bubble-tail-radius,3px)] border border-[var(--cf-bubble-in-border)] bg-[var(--cf-bubble-in-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-in-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
@@ -162,6 +167,12 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                 <path stroke="var(--cf-bubble-in-border)" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" d="M 7.5 0 L 7.5 2.5 C 7.5 8.1 4.6 12.1 1.2 14.3 C 0.6 14.8 0.8 15.5 1.6 15.5 L 11 15.5" />
               </svg>
             )}
+            {layout.bubbleShape === 'pointer' && (
+              <svg aria-hidden="true" viewBox="0 0 7 12" fill="none" className="pointer-events-none absolute top-[10px] -left-[6px] h-[12px] w-[7px]">
+                <path fill="var(--cf-bubble-in-bg)" d="M 7 0 L 1 6 L 7 12 Z" />
+                <path stroke="var(--cf-bubble-in-border)" strokeWidth="1" strokeLinejoin="round" d="M 7 0.5 L 1 6 L 7 11.5" />
+              </svg>
+            )}
           </div>
           {layout.timestampStyle === 'outside' && (
             <span className="pb-0.5 text-[10.5px] leading-none tabular-nums text-muted-foreground">16:12</span>
@@ -175,7 +186,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
             className="chat-bubble relative max-w-[82%] rounded-[var(--cf-bubble-radius,18px)] rounded-br-[var(--cf-bubble-tail-radius,3px)] border border-[var(--cf-bubble-out-border)] bg-[var(--cf-bubble-out-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-out-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]"
             style={{backgroundImage: 'var(--cf-bubble-out-gradient, none)'}}
           >
-            <span>{t('联系人、聊天框与框架布局均可随插件切换', 'Contacts, chat stage & frame layouts switch together')}</span>
+            <span>{t('联系人、气泡、输入栏与框架均可随插件切换', 'Contacts, bubbles, composer & frame switch together')}</span>
             {layout.timestampStyle === 'inline' && (
               <>
                 <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
@@ -186,6 +197,12 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
               <svg aria-hidden="true" viewBox="0 0 11 16" fill="none" className="pointer-events-none absolute -bottom-[1px] -right-[8px] h-[16px] w-[11px] -scale-x-100">
                 <path fill="var(--cf-bubble-out-bg)" d="M 7.5 0 L 11 0 L 11 15.5 L 1.6 15.5 C 0.8 15.5 0.6 14.8 1.2 14.3 C 4.6 12.1 7.5 8.1 7.5 2.5 Z" />
                 <path stroke="var(--cf-bubble-out-border)" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" d="M 7.5 0 L 7.5 2.5 C 7.5 8.1 4.6 12.1 1.2 14.3 C 0.6 14.8 0.8 15.5 1.6 15.5 L 11 15.5" />
+              </svg>
+            )}
+            {layout.bubbleShape === 'pointer' && layout.messageLayout !== 'stream' && (
+              <svg aria-hidden="true" viewBox="0 0 7 12" fill="none" className="pointer-events-none absolute top-[10px] -right-[6px] h-[12px] w-[7px] -scale-x-100">
+                <path fill="var(--cf-bubble-out-bg)" d="M 7 0 L 1 6 L 7 12 Z" />
+                <path stroke="var(--cf-bubble-out-border)" strokeWidth="1" strokeLinejoin="round" d="M 7 0.5 L 1 6 L 7 11.5" />
               </svg>
             )}
           </div>
@@ -457,6 +474,15 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
             {layoutTab === 'contacts' && (
               <div className="flex flex-col gap-2">
                 <LayoutOptionRow
+                  label={t('侧栏顶栏', 'Sidebar Header')}
+                  value={layout.contactHeaderStyle}
+                  options={[
+                    {value: 'titled', label: t('大标题', 'Titled')},
+                    {value: 'compact', label: t('紧凑搜索', 'Compact')},
+                  ]}
+                  onChange={v => setLayoutOption('contactHeaderStyle', v)}
+                />
+                <LayoutOptionRow
                   label={t('会话项样式', 'Contact Row')}
                   value={layout.contactItemStyle}
                   options={[
@@ -477,11 +503,12 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                   onChange={v => setLayoutOption('contactFilterStyle', v)}
                 />
                 <LayoutOptionRow
-                  label={t('头像形状', 'Avatar')}
+                  label={t('头像形状', 'Avatar Shape')}
                   value={layout.avatarShape}
                   options={[
                     {value: 'circle', label: t('圆形', 'Circle')},
-                    {value: 'rounded', label: t('圆角矩形', 'Rounded')},
+                    {value: 'rounded', label: t('圆角', 'Rounded')},
+                    {value: 'square', label: t('微圆方正', 'Square')},
                   ]}
                   onChange={v => setLayoutOption('avatarShape', v)}
                 />
@@ -510,6 +537,28 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                   onChange={v => setLayoutOption('headerStyle', v)}
                 />
                 <LayoutOptionRow
+                  label={t('输入栏布局', 'Composer')}
+                  value={layout.composerStyle}
+                  options={[
+                    {value: 'floating', label: t('悬浮胶囊', 'Pill')},
+                    {value: 'bar', label: t('贴底通栏', 'Bar')},
+                    {value: 'panel', label: t('多行面板', 'Panel')},
+                    {value: 'card', label: t('独立卡片', 'Card')},
+                  ]}
+                  onChange={v => setLayoutOption('composerStyle', v)}
+                />
+                <LayoutOptionRow
+                  label={t('气泡形态', 'Bubble Shape')}
+                  value={layout.bubbleShape}
+                  options={[
+                    {value: 'tail', label: t('弧形尾', 'Tail')},
+                    {value: 'pointer', label: t('侧边尖角', 'Pointer')},
+                    {value: 'rounded', label: t('圆润', 'Rounded')},
+                    {value: 'sharp', label: t('方角', 'Sharp')},
+                  ]}
+                  onChange={v => setLayoutOption('bubbleShape', v)}
+                />
+                <LayoutOptionRow
                   label={t('消息排布', 'Message Flow')}
                   value={layout.messageLayout}
                   options={[
@@ -519,14 +568,23 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                   onChange={v => setLayoutOption('messageLayout', v)}
                 />
                 <LayoutOptionRow
-                  label={t('消息头像', 'Message Avatars')}
+                  label={t('头像显示', 'Avatars')}
                   value={layout.avatarVisibility}
                   options={[
-                    {value: 'both', label: t('双方显示', 'Both')},
+                    {value: 'both', label: t('双方', 'Both')},
                     {value: 'incoming', label: t('仅对方', 'Incoming')},
-                    {value: 'none', label: t('全部隐藏', 'Hidden')},
+                    {value: 'none', label: t('隐藏', 'Hidden')},
                   ]}
                   onChange={v => setLayoutOption('avatarVisibility', v)}
+                />
+                <LayoutOptionRow
+                  label={t('头像对齐', 'Avatar Align')}
+                  value={layout.avatarPosition}
+                  options={[
+                    {value: 'bottom', label: t('贴底', 'Bottom')},
+                    {value: 'top', label: t('顶部对齐', 'Top')},
+                  ]}
+                  onChange={v => setLayoutOption('avatarPosition', v)}
                 />
                 <LayoutOptionRow
                   label={t('时间位置', 'Timestamp')}
@@ -539,14 +597,25 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                   onChange={v => setLayoutOption('timestampStyle', v)}
                 />
                 <LayoutOptionRow
-                  label={t('气泡形态', 'Bubble Shape')}
-                  value={layout.bubbleShape}
+                  label={t('日期分隔', 'Date Divider')}
+                  value={layout.dayDividerStyle}
                   options={[
-                    {value: 'tail', label: t('带尾巴', 'Tail')},
-                    {value: 'rounded', label: t('柔和圆角', 'Rounded')},
-                    {value: 'sharp', label: t('利落方角', 'Sharp')},
+                    {value: 'line', label: t('细线', 'Line')},
+                    {value: 'pill', label: t('悬浮胶囊', 'Pill')},
+                    {value: 'plain', label: t('极简标签', 'Plain')},
                   ]}
-                  onChange={v => setLayoutOption('bubbleShape', v)}
+                  onChange={v => setLayoutOption('dayDividerStyle', v)}
+                />
+                <LayoutOptionRow
+                  label={t('对话背景', 'Wallpaper')}
+                  value={layout.chatWallpaper}
+                  options={[
+                    {value: 'none', label: t('纯色', 'None')},
+                    {value: 'dots', label: t('微点阵', 'Dots')},
+                    {value: 'pattern', label: t('细斜纹', 'Pattern')},
+                    {value: 'aurora', label: t('柔光', 'Aurora')},
+                  ]}
+                  onChange={v => setLayoutOption('chatWallpaper', v)}
                 />
                 <LayoutOptionRow
                   label={t('消息宽度', 'Timeline')}
@@ -556,16 +625,6 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                     {value: 'centered', label: t('居中阅读', 'Centered')},
                   ]}
                   onChange={v => setLayoutOption('timelineWidth', v)}
-                />
-                <LayoutOptionRow
-                  label={t('输入栏样式', 'Composer')}
-                  value={layout.composerStyle}
-                  options={[
-                    {value: 'floating', label: t('悬浮胶囊', 'Floating')},
-                    {value: 'docked', label: t('贴底通栏', 'Docked')},
-                    {value: 'card', label: t('独立卡片', 'Card')},
-                  ]}
-                  onChange={v => setLayoutOption('composerStyle', v)}
                 />
               </div>
             )}

@@ -113,7 +113,8 @@ const StableMessageComposer = memo(MessageComposer, (prev, next) =>
   && prev.onSendFailed === next.onSendFailed
   && prev.onAuthError === next.onAuthError
   && prev.onOpenSettings === next.onOpenSettings
-  && prev.onContactRenamed === next.onContactRenamed,
+  && prev.onContactRenamed === next.onContactRenamed
+  && prev.composerStyle === next.composerStyle,
 )
 const sendLabelPairs: Record<string, [string, string]> = {
   received: ['已接收', 'Received'],
@@ -269,8 +270,8 @@ function ScrollOnSend({seq}: {seq: number}) {
   return null
 }
 
-function Conversation({token, contact, online, telegramEnabled, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, drawerOpen, onToggleDrawer, onOpenSettings, controls, networkOnline, visible, headerStyle = 'floating', messageLayout = 'split', timestampStyle = 'inline'}: {
-  token: string; contact: Contact; online: boolean; telegramEnabled: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;onOpenSettings?:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean;headerStyle?:'floating'|'bar'|'minimal';messageLayout?:'split'|'stream';timestampStyle?:'inline'|'outside'|'hover'
+function Conversation({token, contact, online, telegramEnabled, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, drawerOpen, onToggleDrawer, onOpenSettings, controls, networkOnline, visible, headerStyle = 'floating', messageLayout = 'split', timestampStyle = 'inline', composerStyle = 'floating'}: {
+  token: string; contact: Contact; online: boolean; telegramEnabled: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;onOpenSettings?:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean;headerStyle?:'floating'|'bar'|'minimal';messageLayout?:'split'|'stream';timestampStyle?:'inline'|'outside'|'hover';composerStyle?:'floating'|'bar'|'panel'|'card'
 }) {
   const {t} = useI18n()
   const [query, setQuery] = useState('')
@@ -867,6 +868,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       onAuthError={onAuthError}
       onOpenSettings={onOpenSettings ? handleOpenSettings : undefined}
       onContactRenamed={handleContactRenamed}
+      composerStyle={composerStyle}
     />
   </section>
 }
@@ -1996,52 +1998,100 @@ export function MessagesPanel({
       {/* Column 2: Conversation List Pane */}
       <aside aria-label={t('会话侧栏', 'Chat list sidebar')} className={cn('wx-sidebar flex min-h-0 w-full shrink-0 flex-col border-r border-border bg-sidebar md:w-[var(--chat-list-width)]', active && (focused?'hidden':'hidden md:flex'))}>
         <div className={cn('flex shrink-0 flex-col gap-2 border-b border-border/60 px-3 pt-2.5', view === 'chats' && layout.contactFilterStyle === 'tabs' ? 'pb-0' : 'pb-2.5')}>
-          <div className="relative flex h-8 items-center justify-between gap-2">
-            <div className="flex items-center gap-1 md:hidden">
-              {controls}
-              {notifications && <NotificationSettingsDialog notifications={notifications} />}
+          {layout.contactHeaderStyle === 'compact' ? (
+            <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1 md:hidden">
+                {controls}
+                {notifications && <NotificationSettingsDialog notifications={notifications} />}
+              </div>
+              <div className="relative flex min-w-0 flex-1 items-center">
+                <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground/80" />
+                <Input
+                  aria-label={view==='chats'?t('搜索会话', 'Search chats'):t('搜索通讯录', 'Search directory')}
+                  placeholder={t('搜索', 'Search')}
+                  maxLength={100}
+                  value={query}
+                  onChange={e => setQuery(e.target.value)}
+                  className="h-[32px] rounded-[7px] border border-border/55 bg-foreground/[0.045] pl-8 pr-3 text-[13px] shadow-none placeholder:text-muted-foreground/75 focus-visible:border-primary/40 focus-visible:bg-card focus-visible:ring-0"
+                />
+              </div>
+              <div className="flex shrink-0 items-center">
+                <CreateGroupDialog
+                  token={token}
+                  online={Boolean(status?.wechatOnline) && networkOnline}
+                  demo={status?.demo}
+                  onCreated={(roomWxId, name) => {
+                    const created: Contact = {
+                      wxId: roomWxId,
+                      name,
+                      nickname: name,
+                      kind: 'group',
+                      category: 'group',
+                      hasAvatar: false,
+                      lastActivity: Math.floor(Date.now() / 1000),
+                      lastSequence: 0,
+                      lastBody: '',
+                      lastType: 'text',
+                      unsyncedCount: 0,
+                    }
+                    setContacts(prev => [created, ...prev.filter(c => c.wxId !== roomWxId)])
+                    selectContact(created)
+                    events.emit({event: 'change', data: {type: 'contacts'}})
+                  }}
+                  onAuthError={onAuthError}
+                />
+              </div>
             </div>
-            <h1 className="pointer-events-none absolute inset-x-10 truncate text-center text-[15px] font-semibold tracking-tight text-foreground">
-              {view === 'directory' ? t('通讯录', 'Contacts') : t('消息', 'Chats')}
-            </h1>
-            <div className="ml-auto flex shrink-0 items-center gap-1">
-              <CreateGroupDialog
-                token={token}
-                online={Boolean(status?.wechatOnline) && networkOnline}
-                demo={status?.demo}
-                onCreated={(roomWxId, name) => {
-                  const created: Contact = {
-                    wxId: roomWxId,
-                    name,
-                    nickname: name,
-                    kind: 'group',
-                    category: 'group',
-                    hasAvatar: false,
-                    lastActivity: Math.floor(Date.now() / 1000),
-                    lastSequence: 0,
-                    lastBody: '',
-                    lastType: 'text',
-                    unsyncedCount: 0,
-                  }
-                  setContacts(prev => [created, ...prev.filter(c => c.wxId !== roomWxId)])
-                  selectContact(created)
-                  events.emit({event: 'change', data: {type: 'contacts'}})
-                }}
-                onAuthError={onAuthError}
-              />
-            </div>
-          </div>
-          <div className="relative flex items-center">
-            <Search className="pointer-events-none absolute left-3 size-3.5 text-muted-foreground/80" />
-            <Input
-              aria-label={view==='chats'?t('搜索会话', 'Search chats'):t('搜索通讯录', 'Search directory')}
-              placeholder={t('搜索', 'Search')}
-              maxLength={100}
-              value={query}
-              onChange={e => setQuery(e.target.value)}
-              className="h-[34px] rounded-full border border-border/55 bg-foreground/[0.04] pl-8 pr-4 text-[13px] shadow-none placeholder:text-muted-foreground/75 focus-visible:border-primary/40 focus-visible:bg-card focus-visible:ring-0"
-            />
-          </div>
+          ) : (
+            <>
+              <div className="relative flex h-8 items-center justify-between gap-2">
+                <div className="flex items-center gap-1 md:hidden">
+                  {controls}
+                  {notifications && <NotificationSettingsDialog notifications={notifications} />}
+                </div>
+                <h1 className="pointer-events-none absolute inset-x-10 truncate text-center text-[15px] font-semibold tracking-tight text-foreground">
+                  {view === 'directory' ? t('通讯录', 'Contacts') : t('消息', 'Chats')}
+                </h1>
+                <div className="ml-auto flex shrink-0 items-center gap-1">
+                  <CreateGroupDialog
+                    token={token}
+                    online={Boolean(status?.wechatOnline) && networkOnline}
+                    demo={status?.demo}
+                    onCreated={(roomWxId, name) => {
+                      const created: Contact = {
+                        wxId: roomWxId,
+                        name,
+                        nickname: name,
+                        kind: 'group',
+                        category: 'group',
+                        hasAvatar: false,
+                        lastActivity: Math.floor(Date.now() / 1000),
+                        lastSequence: 0,
+                        lastBody: '',
+                        lastType: 'text',
+                        unsyncedCount: 0,
+                      }
+                      setContacts(prev => [created, ...prev.filter(c => c.wxId !== roomWxId)])
+                      selectContact(created)
+                      events.emit({event: 'change', data: {type: 'contacts'}})
+                    }}
+                    onAuthError={onAuthError}
+                  />
+                </div>
+              </div>
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-3 size-3.5 text-muted-foreground/80" />
+                <Input
+                  aria-label={view==='chats'?t('搜索会话', 'Search chats'):t('搜索通讯录', 'Search directory')}
+                  placeholder={t('搜索', 'Search')}
+                  maxLength={100}
+                  value={query}
+                  onChange={e => setQuery(e.target.value)}
+                  className="h-[34px] rounded-full border border-border/55 bg-foreground/[0.04] pl-8 pr-4 text-[13px] shadow-none placeholder:text-muted-foreground/75 focus-visible:border-primary/40 focus-visible:bg-card focus-visible:ring-0"
+                />
+              </div>
+            </>
+          )}
           {view === 'chats' && layout.contactFilterStyle !== 'hidden' && (
             layout.contactFilterStyle === 'pills' ? (
               <div className="flex items-center gap-1 overflow-x-auto pb-0.5" role="tablist" aria-label={t('会话筛选', 'Filter chats')}>
@@ -2154,6 +2204,7 @@ export function MessagesPanel({
             headerStyle={layout.headerStyle}
             messageLayout={layout.messageLayout}
             timestampStyle={layout.timestampStyle}
+            composerStyle={layout.composerStyle}
           />
           {drawerOpen && (
             <ChatInfoDrawer

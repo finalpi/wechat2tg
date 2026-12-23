@@ -2,7 +2,7 @@ import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
   id: 'workbench',
-  order: 2,
+  order: 4,
   version: '1.0.0',
   author: 'builtin',
   name: {zh: '高效工作台', en: 'Focus Workbench'},

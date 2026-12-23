@@ -47,58 +47,49 @@ export type ThemeRailStyle = 'neutral' | 'tinted'
 export type ThemeHeaderStyle = 'floating' | 'bar' | 'minimal'
 export type ThemeTimelineWidth = 'full' | 'centered'
 export type ThemeDensity = 'compact' | 'comfortable' | 'spacious'
-export type ThemeBubbleShape = 'tail' | 'rounded' | 'sharp'
-export type ThemeComposerStyle = 'floating' | 'docked' | 'card'
-export type ThemeAvatarShape = 'circle' | 'rounded'
+export type ThemeBubbleShape = 'tail' | 'pointer' | 'rounded' | 'sharp'
+export type ThemeComposerStyle = 'floating' | 'bar' | 'panel' | 'card'
+export type ThemeAvatarShape = 'circle' | 'rounded' | 'square'
+export type ThemeAvatarPosition = 'bottom' | 'top'
 export type ThemeChromeStyle = 'flat' | 'frosted'
 export type ThemeUnreadStyle = 'pill' | 'dot'
+export type ThemeContactHeaderStyle = 'titled' | 'compact'
 export type ThemeContactItemStyle = 'card' | 'compact' | 'minimal'
 export type ThemeContactFilterStyle = 'tabs' | 'pills' | 'hidden'
 export type ThemeMessageLayout = 'split' | 'stream'
 export type ThemeAvatarVisibility = 'both' | 'incoming' | 'none'
 export type ThemeTimestampStyle = 'inline' | 'outside' | 'hover'
+export type ThemeDayDividerStyle = 'line' | 'pill' | 'plain'
+export type ThemeChatWallpaper = 'none' | 'dots' | 'pattern' | 'aurora'
 
 /**
- * Full declarative layout blueprint for a theme plugin.
- * Every major UI region (frame, navigation, contacts list, chat stage, messages,
- * avatars, timestamps, header, composer, chrome) is controllable by plugins and
- * mix-and-matchable at runtime.
+ * Complete declarative layout blueprint for a theme plugin.
+ * Every UI region (frame, navigation, contacts header/list/filters, chat wallpaper,
+ * header, day dividers, message layout, avatars, bubble tails/pointers, timestamps,
+ * and message composer) is controllable by plugins and mix-and-matchable live.
  */
 export interface ThemeLayoutConfig {
-  /** Desktop navigation architecture: 3-col icon rail, 2-col sidebar footer, or top bar. */
   navigation?: ThemeNavLayout
-  /** Side of the workspace where the contacts sidebar sits on desktop. */
   sidebarPosition?: ThemeSidebarPosition
-  /** Workspace framing: flush edge-to-edge panes vs independent floating rounded cards. */
   frameStyle?: ThemeFrameStyle
-  /** Icon rail treatment (used when navigation === 'rail'). */
   railStyle?: ThemeRailStyle
-  /** Chat header style: floating title pill, classic full-width bar, or slim minimal bar. */
   headerStyle?: ThemeHeaderStyle
-  /** Message timeline reading column width: fluid full width or centered 820px. */
   timelineWidth?: ThemeTimelineWidth
-  /** Information density across contact rows, timeline spacing, and bubble padding. */
   density?: ThemeDensity
-  /** Chat bubble geometry: curved corner tail, tailless rounded pill, or crisp square corners. */
   bubbleShape?: ThemeBubbleShape
-  /** Bottom composer framing: floating pill, flush docked bar, or elevated card. */
   composerStyle?: ThemeComposerStyle
-  /** Avatar geometry across contacts, headers, and message rails. */
   avatarShape?: ThemeAvatarShape
-  /** Surface material treatment: solid flat panels vs frosted glass backdrop. */
+  avatarPosition?: ThemeAvatarPosition
   chrome?: ThemeChromeStyle
-  /** Unread indicator treatment in the contact list: numbered pill vs minimal dot. */
   unreadStyle?: ThemeUnreadStyle
-  /** Contact row presentation: rich card, compact single-line with accent bar, or minimal list. */
+  contactHeaderStyle?: ThemeContactHeaderStyle
   contactItemStyle?: ThemeContactItemStyle
-  /** Contact category filter bar style: underline tabs, rounded pills, or hidden. */
   contactFilterStyle?: ThemeContactFilterStyle
-  /** Chat message alignment: classic left/right split vs unified left-aligned stream. */
   messageLayout?: ThemeMessageLayout
-  /** Which message avatars are shown in the chat timeline. */
   avatarVisibility?: ThemeAvatarVisibility
-  /** Message timestamp placement: inline inside bubble, outside beside bubble, or on hover. */
   timestampStyle?: ThemeTimestampStyle
+  dayDividerStyle?: ThemeDayDividerStyle
+  chatWallpaper?: ThemeChatWallpaper
 }
 
 export type ResolvedThemeLayout = Required<ThemeLayoutConfig>
@@ -114,19 +105,23 @@ export const DEFAULT_THEME_LAYOUT: ResolvedThemeLayout = {
   bubbleShape: 'tail',
   composerStyle: 'floating',
   avatarShape: 'circle',
+  avatarPosition: 'bottom',
   chrome: 'flat',
   unreadStyle: 'pill',
+  contactHeaderStyle: 'titled',
   contactItemStyle: 'card',
   contactFilterStyle: 'tabs',
   messageLayout: 'split',
   avatarVisibility: 'both',
   timestampStyle: 'inline',
+  dayDividerStyle: 'line',
+  chatWallpaper: 'none',
 }
 
 export interface ThemePlugin {
   /** Optional schema version for exported/imported JSON theme packs. */
   schemaVersion?: number
-  /** Unique lowercase slug (`^[a-z0-9][a-z0-9_-]{0,47}$`), e.g. `classic`, `minimal`, `frosted`. */
+  /** Unique lowercase slug (`^[a-z0-9][a-z0-9_-]{0,47}$`), e.g. `classic`, `wechat`, `telegram`. */
   id: string
   /** Optional sort order for built-in themes (lower shows first). */
   order?: number

@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AtSign, Maximize2, Minimize2, Smile, Terminal} from 'lucide-react'
+import {AtSign, Maximize2, Minimize2, SendHorizontal, Smile, Terminal} from 'lucide-react'
 import {
   CfAiSparkle as Sparkles,
   CfAttachment as Paperclip,
@@ -28,6 +28,7 @@ import {
   type SlashCommandSpec,
 } from '@/lib/slash-commands'
 import {tr, useI18n} from '@/lib/i18n'
+import {cn} from '@/lib/utils'
 import {ContactAvatar} from './message-content'
 import {EmojiPicker} from './emoji-picker'
 import {MessageEditor, type MessageEditorHandle} from './message-editor'
@@ -126,10 +127,10 @@ export interface ComposerDraft {
   error?: string
 }
 
-export function MessageComposer({token, contact, online, quote, draft, droppedBatch, focusAiRequest, onClearQuote, onSending, onSent, onSendFailed, onAuthError, onOpenSettings, onContactRenamed, offlineReason}: {
+export function MessageComposer({token, contact, online, quote, draft, droppedBatch, focusAiRequest, onClearQuote, onSending, onSent, onSendFailed, onAuthError, onOpenSettings, onContactRenamed, offlineReason, composerStyle = 'floating'}: {
   token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; droppedBatch?: {id: number; files: File[]} | null; focusAiRequest?: {id: number; message: ChatMessage} | null; offlineReason?:string
   onClearQuote: () => void; onSending?: (row: ChatMessage) => void; onSent: (row: ChatMessage, replacedTempId?: number) => void; onSendFailed?: (tempId: number) => void; onAuthError: (error: unknown) => void
-  onOpenSettings?: () => void; onContactRenamed?: (wxId: string, newName: string) => void
+  onOpenSettings?: () => void; onContactRenamed?: (wxId: string, newName: string) => void; composerStyle?: 'floating' | 'bar' | 'panel' | 'card'
 }) {
   const {t} = useI18n()
   const [body, setBody] = useState(draft.body || '')
@@ -180,12 +181,12 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       return
     }
     const desktop = (window.innerWidth || 0) >= 768
-    const minHeight = 30
+    const minHeight = composerStyle === 'panel' ? (desktop ? 76 : 42) : composerStyle === 'card' ? (desktop ? 44 : 34) : 30
     field.style.height=`${minHeight}px`
-    const maximum=Math.min(desktop ? 160 : 140,Math.max(minHeight,(window.visualViewport?.height || window.innerHeight)*0.24))
+    const maximum=Math.min(desktop ? 180 : 140,Math.max(minHeight,(window.visualViewport?.height || window.innerHeight)*0.26))
     field.style.height=`${Math.min(maximum,Math.max(minHeight,field.scrollHeight))}px`
   }
-  useLayoutEffect(resizeInput,[body, halfScreen])
+  useLayoutEffect(resizeInput,[body, halfScreen, composerStyle])
   useEffect(()=>{
     let width=0
     const observer=new ResizeObserver(entries=>{const next=entries[0]?.contentRect.width || 0;if(next!==width){width=next;resizeInput()}})
@@ -934,6 +935,85 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     return parseSlashCommand(body)
   }, [body, hasFiles, quote])
 
+  const canSendNow = !locked && online && (Boolean(body.trim()) || hasFiles)
+  const attachDisabled = locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0
+  const slashDisabled = locked || Boolean(quote) || hasFiles
+  const mentionDisabled = locked || !online || Boolean(quote) || hasFiles
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return
+    if (showSlashMenu && slashOptions) {
+      if (e.key === 'Escape') {e.preventDefault(); setSlashDismissed(true); return}
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        setActiveSlash(value => (value + (e.key === 'ArrowDown' ? 1 : slashOptions.length - 1)) % slashOptions.length)
+        return
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault()
+        const picked = slashOptions[activeSlash] || slashOptions[0]
+        if (picked) chooseSlashCommand(picked)
+        return
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault()
+        const exact = parseSlashCommand(body)
+        if (exact) {
+          textarea.current?.clear()
+          setBody(''); setInlineMentions([]); setSlashDismissed(true)
+          void executeSlashCommand(exact)
+        } else {
+          const picked = slashOptions[activeSlash] || slashOptions[0]
+          if (picked) chooseSlashCommand(picked)
+        }
+        return
+      }
+    }
+    if (showMembers) {
+      if (e.key === 'Escape') {e.preventDefault(); closeMembers(); return}
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {e.preventDefault(); setActiveMember(value => memberOptions.length ? (value + (e.key === 'ArrowDown' ? 1 : memberOptions.length - 1)) % memberOptions.length : 0); return}
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        if (e.key === 'Tab' && !memberOptions[activeMember]) {closeMembers(); return}
+        e.preventDefault(); if (memberOptions[activeMember]) chooseMember(memberOptions[activeMember]); return
+      }
+    }
+    if (e.key === 'Escape' && showEmoji) {e.preventDefault(); setShowEmoji(false); return}
+    if (e.key === 'Enter') {
+      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
+        e.preventDefault()
+        insertText('\n')
+        return
+      }
+      e.preventDefault()
+      void submit()
+    }
+  }
+
+  const triggerSlashMenu = () => {
+    setShowEmoji(false); closeMembers()
+    setBody('/'); setInlineMentions([]); setSlashDismissed(false); setActiveSlash(0)
+    requestAnimationFrame(() => {textarea.current?.focus(); textarea.current?.setSelectionRange(1, 1)})
+  }
+
+  const editorNode = (
+    <MessageEditor
+      ref={textarea}
+      value={body}
+      disabled={pending || !online || (busy && hasFiles)}
+      group={contact.kind === 'group'}
+      expanded={showMembers}
+      fullHeight={halfScreen}
+      controls={showMembers ? listId : undefined}
+      activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
+      onChange={changeBody}
+      onSelect={updateMentionQuery}
+      onCompositionStart={() => {composing.current = true; setShowMembers(false)}}
+      onCompositionEnd={() => {composing.current = false}}
+      onPaste={e => {if (e.clipboardData.files.length && !locked) {e.preventDefault(); addFiles(e.clipboardData.files)}}}
+      onKeyDown={handleEditorKeyDown}
+    />
+  )
+
   return <div ref={composer} className="wx-composer-shell relative shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 md:px-5 md:pb-4">
     <MomentsDialog
       open={momentsOpen}
@@ -1022,7 +1102,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       <p className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter 确认 · Esc 关闭', '↑ ↓ Select · Enter Confirm · Esc Close')}</p>
     </div>}
 
-    {/* True ONCE Campfire signature bottom pill-capsule composer */}
+    {/* Pluggable composer shell (floating | bar | panel | card) */}
     <div className="wx-composer-inner flex w-full flex-col gap-2">
       {!online && <Alert><AlertDescription>{offlineReason || t('微信未连接，暂时无法发送。', 'WeChat is offline. Unable to send right now.')}</AlertDescription></Alert>}
 
@@ -1120,61 +1200,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       {halfScreen ? (
         <div className="flex h-[46dvh] min-h-[240px] max-h-[520px] w-full flex-col overflow-hidden rounded-[20px] border border-foreground/20 bg-card transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
           <div className="flex min-h-0 flex-1 flex-col">
-            <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers} fullHeight
-              controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
-              onChange={changeBody}
-              onSelect={updateMentionQuery}
-              onCompositionStart={() => {composing.current = true; setShowMembers(false)}}
-              onCompositionEnd={() => {composing.current = false}}
-              onPaste={e => {if (e.clipboardData.files.length && !locked) {e.preventDefault(); addFiles(e.clipboardData.files)}}}
-              onKeyDown={e => {
-                if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return
-                if (showSlashMenu && slashOptions) {
-                  if (e.key === 'Escape') {e.preventDefault(); setSlashDismissed(true); return}
-                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                    e.preventDefault()
-                    setActiveSlash(value => (value + (e.key === 'ArrowDown' ? 1 : slashOptions.length - 1)) % slashOptions.length)
-                    return
-                  }
-                  if (e.key === 'Tab') {
-                    e.preventDefault()
-                    const picked = slashOptions[activeSlash] || slashOptions[0]
-                    if (picked) chooseSlashCommand(picked)
-                    return
-                  }
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    const exact = parseSlashCommand(body)
-                    if (exact) {
-                      textarea.current?.clear()
-                      setBody(''); setInlineMentions([]); setSlashDismissed(true)
-                      void executeSlashCommand(exact)
-                    } else {
-                      const picked = slashOptions[activeSlash] || slashOptions[0]
-                      if (picked) chooseSlashCommand(picked)
-                    }
-                    return
-                  }
-                }
-                if (showMembers) {
-                  if (e.key === 'Escape') {e.preventDefault(); closeMembers(); return}
-                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {e.preventDefault(); setActiveMember(value => memberOptions.length ? (value + (e.key === 'ArrowDown' ? 1 : memberOptions.length - 1)) % memberOptions.length : 0); return}
-                  if (e.key === 'Enter' || e.key === 'Tab') {
-                    if (e.key === 'Tab' && !memberOptions[activeMember]) {closeMembers(); return}
-                    e.preventDefault(); if (memberOptions[activeMember]) chooseMember(memberOptions[activeMember]); return
-                  }
-                }
-                if (e.key === 'Escape' && showEmoji) {e.preventDefault(); setShowEmoji(false); return}
-                if (e.key === 'Enter') {
-                  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
-                    e.preventDefault()
-                    insertText('\n')
-                    return
-                  }
-                  e.preventDefault()
-                  void submit()
-                }
-              }} />
+            {editorNode}
           </div>
 
           <div className="flex shrink-0 items-center justify-between gap-2 px-2 py-1.5">
@@ -1182,58 +1208,169 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'WeChat emoji')} title={t('微信表情', 'WeChat emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
                 <Smile className="size-[18px]" />
               </Button>
-              <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}>
+              <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={attachDisabled} onClick={() => input.current?.click()}>
                 <Paperclip className="size-[17px]" />
               </Button>
               {contact.kind === 'group' && (
-                <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('提及群成员', 'Mention group member')} title={t('@ 群成员', '@ Mention')} disabled={locked || !online || Boolean(quote) || hasFiles} onClick={() => {setShowEmoji(false); insertText('@')}}>
+                <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('提及群成员', 'Mention group member')} title={t('@ 群成员', '@ Mention')} disabled={mentionDisabled} onClick={() => {setShowEmoji(false); insertText('@')}}>
                   <AtSign className="size-[17px]" />
                 </Button>
               )}
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground"
-                aria-label={t('快捷指令', 'Slash commands')}
-                title={t('快捷指令（输入 / 也可呼出）', 'Slash commands (or type /)')}
-                disabled={locked || Boolean(quote) || hasFiles}
-                onClick={() => {
-                  setShowEmoji(false); closeMembers()
-                  setBody('/'); setInlineMentions([]); setSlashDismissed(false); setActiveSlash(0)
-                  requestAnimationFrame(() => {textarea.current?.focus(); textarea.current?.setSelectionRange(1, 1)})
-                }}
-              >
+              <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('快捷指令', 'Slash commands')} title={t('快捷指令（输入 / 也可呼出）', 'Slash commands (or type /)')} disabled={slashDisabled} onClick={triggerSlashMenu}>
                 <Terminal className="size-[16px]" />
               </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-primary"
-                aria-label={t('AI 回复建议', 'AI reply suggestions')}
-                title={t('AI 回复建议（等同 /ai）', 'AI reply suggestions (/ai)')}
-                disabled={locked}
-                onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}
-              >
+              <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-primary" aria-label={t('AI 回复建议', 'AI reply suggestions')} title={t('AI 回复建议（等同 /ai）', 'AI reply suggestions (/ai)')} disabled={locked} onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}>
                 <Sparkles className="size-[16px]" />
               </Button>
             </div>
-            <div className="flex items-center gap-0.5">
+            <div className="flex items-center gap-1">
               {busy && <Spinner className="mx-1.5 size-3.5 text-muted-foreground" />}
+              <Button type="button" variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('收起输入框', 'Collapse editor')} title={t('收起', 'Collapse')} onClick={() => {setHalfScreen(false); requestAnimationFrame(() => textarea.current?.focus())}}>
+                <Minimize2 className="size-[16px]" />
+              </Button>
+              <Button type="button" size="sm" className="h-8 rounded-full px-3.5 text-xs font-medium" disabled={!canSendNow} onClick={() => void submit()}>
+                {t('发送', 'Send')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : composerStyle === 'panel' ? (
+        /* Desktop Multi-line Panel Composer (classic WeChat Desktop style: top toolbar, roomy textarea, bottom-right Send) */
+        <div className="wx-composer-panel flex w-full flex-col border-t border-border bg-[var(--cf-composer-bg,var(--cf-bg-elevated))] px-3 pt-1.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] md:px-4 md:pb-3">
+          <div className="flex items-center justify-between gap-1 pb-1">
+            <div className="flex items-center gap-0.5">
+              <Button variant="ghost" size="icon" className="size-8 rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'Emoji')} title={t('表情', 'Emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
+                <Smile className="size-[18px]" />
+              </Button>
+              <Button variant="ghost" size="icon" className="size-8 rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片', 'Send files or images')} disabled={attachDisabled} onClick={() => input.current?.click()}>
+                <Paperclip className="size-[17px]" />
+              </Button>
+              {contact.kind === 'group' && (
+                <Button variant="ghost" size="icon" className="size-8 rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('提及群成员', 'Mention member')} title={t('@ 群成员', '@ Mention')} disabled={mentionDisabled} onClick={() => {setShowEmoji(false); insertText('@')}}>
+                  <AtSign className="size-[17px]" />
+                </Button>
+              )}
+              <Button variant="ghost" size="icon" className="size-8 rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('快捷指令', 'Slash commands')} title={t('快捷指令（输入 / 呼出）', 'Slash commands (/)')} disabled={slashDisabled} onClick={triggerSlashMenu}>
+                <Terminal className="size-[16px]" />
+              </Button>
+              <Button variant="ghost" size="icon" className="size-8 rounded-[6px] text-muted-foreground hover:bg-muted hover:text-primary" aria-label={t('AI 回复建议', 'AI reply suggestions')} title={t('AI 回复建议（/ai）', 'AI reply suggestions (/ai)')} disabled={locked} onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}>
+                <Sparkles className="size-[16px]" />
+              </Button>
+            </div>
+            <Button variant="ghost" size="icon" className="size-7 rounded-[6px] text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('放大为半屏编辑', 'Expand editor')} title={t('半屏编辑', 'Expand editor')} disabled={locked} onClick={() => {setHalfScreen(true); requestAnimationFrame(() => textarea.current?.focus())}}>
+              <Maximize2 className="size-[15px]" />
+            </Button>
+          </div>
+          <div className="min-w-0 flex-1 px-0.5">
+            {editorNode}
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-1.5">
+            <span className="hidden text-[11px] text-muted-foreground/75 select-none md:inline">
+              {t('Enter 发送 · Shift+Enter 换行', 'Enter to send · Shift+Enter for newline')}
+            </span>
+            <div className="ml-auto flex items-center gap-2">
+              {busy && <Spinner className="size-3.5 text-muted-foreground" />}
               <Button
                 type="button"
-                variant="ghost"
-                size="icon"
-                className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground"
-                aria-label={t('收起输入框', 'Collapse editor')}
-                title={t('收起', 'Collapse')}
-                onClick={() => {setHalfScreen(false); requestAnimationFrame(() => textarea.current?.focus())}}
+                size="sm"
+                disabled={!canSendNow}
+                onClick={() => void submit()}
+                className={cn(
+                  'h-8 rounded-[4px] px-5 text-[13px] font-medium transition-colors',
+                  canSendNow
+                    ? 'bg-primary text-primary-foreground hover:bg-primary/90'
+                    : 'bg-muted text-muted-foreground hover:bg-muted',
+                )}
               >
-                <Minimize2 className="size-[16px]" />
+                {t('发送', 'Send')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : composerStyle === 'bar' ? (
+        /* Flush Classic IM Bottom Bar (Telegram Desktop style: left paperclip, borderless input, right emoji/AI + circular send) */
+        <div className="wx-composer-bar flex w-full items-end gap-1.5 border-t border-border bg-[var(--cf-composer-bg,var(--cf-bg-elevated))] px-2.5 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-4">
+          <Button variant="ghost" size="icon" className="size-9 shrink-0 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images')} disabled={attachDisabled} onClick={() => input.current?.click()}>
+            <Paperclip className="size-[19px]" />
+          </Button>
+          <div className="min-w-0 flex-1 py-0.5">
+            {editorNode}
+          </div>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {busy && <Spinner className="mx-1 size-3.5 text-muted-foreground" />}
+            <Button variant="ghost" size="icon" className="size-9 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'Emoji')} title={t('表情（输入 / 呼出指令）', 'Emoji (type / for commands)')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
+              <Smile className="size-[19px]" />
+            </Button>
+            <Button variant="ghost" size="icon" className="size-9 rounded-full text-muted-foreground hover:bg-muted hover:text-primary" aria-label={t('AI 回复建议', 'AI reply suggestions')} title={t('AI 回复建议（/ai）', 'AI reply suggestions (/ai)')} disabled={locked} onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}>
+              <Sparkles className="size-[17px]" />
+            </Button>
+            <Button variant="ghost" size="icon" className="hidden size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground sm:inline-flex" aria-label={t('放大为半屏编辑', 'Expand editor')} title={t('半屏编辑', 'Expand editor')} disabled={locked} onClick={() => {setHalfScreen(true); requestAnimationFrame(() => textarea.current?.focus())}}>
+              <Maximize2 className="size-[15px]" />
+            </Button>
+            <Button
+              type="button"
+              size="icon"
+              aria-label={t('发送消息', 'Send message')}
+              title={t('发送 (Enter)', 'Send (Enter)')}
+              disabled={!canSendNow}
+              onClick={() => void submit()}
+              className={cn(
+                'ml-0.5 size-9 shrink-0 rounded-full transition-all',
+                canSendNow
+                  ? 'bg-primary text-primary-foreground shadow-xs hover:bg-primary/90'
+                  : 'bg-transparent text-muted-foreground/50 hover:bg-transparent',
+              )}
+            >
+              <SendHorizontal className="size-[18px]" />
+            </Button>
+          </div>
+        </div>
+      ) : composerStyle === 'card' ? (
+        /* Elevated Card Composer (detached rounded card with editor on top & action footer below) */
+        <div className="wx-composer-card flex w-full flex-col rounded-[14px] border border-border bg-card px-2.5 pt-2 pb-1.5 shadow-[0_2px_12px_rgb(0_0_0_/_5%)] transition-[border-color,box-shadow] focus-within:border-primary/45 focus-within:ring-2 focus-within:ring-primary/15">
+          <div className="min-w-0 px-0.5">
+            {editorNode}
+          </div>
+          <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/55 pt-1.5">
+            <div className="flex items-center gap-0.5">
+              <Button variant="ghost" size="icon" className="size-7 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'Emoji')} title={t('表情', 'Emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
+                <Smile className="size-[16px]" />
+              </Button>
+              <Button variant="ghost" size="icon" className="size-7 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('附件', 'Attach files')} disabled={attachDisabled} onClick={() => input.current?.click()}>
+                <Paperclip className="size-[15px]" />
+              </Button>
+              {contact.kind === 'group' && (
+                <Button variant="ghost" size="icon" className="size-7 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('提及群成员', 'Mention')} title={t('@ 群成员', '@ Mention')} disabled={mentionDisabled} onClick={() => {setShowEmoji(false); insertText('@')}}>
+                  <AtSign className="size-[15px]" />
+                </Button>
+              )}
+              <Button variant="ghost" size="icon" className="size-7 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('快捷指令', 'Slash commands')} title={t('快捷指令', 'Slash commands')} disabled={slashDisabled} onClick={triggerSlashMenu}>
+                <Terminal className="size-[15px]" />
+              </Button>
+              <Button variant="ghost" size="icon" className="size-7 rounded-md text-muted-foreground hover:bg-muted hover:text-primary" aria-label={t('AI 回复建议', 'AI reply suggestions')} title={t('AI 回复建议', 'AI reply suggestions')} disabled={locked} onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}>
+                <Sparkles className="size-[15px]" />
+              </Button>
+              <Button variant="ghost" size="icon" className="size-7 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('放大为半屏编辑', 'Expand editor')} title={t('半屏编辑', 'Expand editor')} disabled={locked} onClick={() => {setHalfScreen(true); requestAnimationFrame(() => textarea.current?.focus())}}>
+                <Maximize2 className="size-[14px]" />
+              </Button>
+            </div>
+            <div className="flex items-center gap-2">
+              {busy && <Spinner className="size-3.5 text-muted-foreground" />}
+              <Button
+                type="button"
+                size="sm"
+                disabled={!canSendNow}
+                onClick={() => void submit()}
+                className="h-7 gap-1 rounded-[8px] px-3 text-xs font-medium"
+              >
+                <SendHorizontal className="size-3.5" />
+                {t('发送', 'Send')}
               </Button>
             </div>
           </div>
         </div>
       ) : (
+        /* Floating Single-Row Pill Capsule (default clean composer) */
         <div className="flex items-end">
           <div className="wx-composer-capsule flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-card py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
             <Button
@@ -1250,66 +1387,12 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
             </Button>
 
             <div className="min-w-0 flex-1">
-              <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers}
-                controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
-                onChange={changeBody}
-                onSelect={updateMentionQuery}
-                onCompositionStart={() => {composing.current = true; setShowMembers(false)}}
-                onCompositionEnd={() => {composing.current = false}}
-                onPaste={e => {if (e.clipboardData.files.length && !locked) {e.preventDefault(); addFiles(e.clipboardData.files)}}}
-                onKeyDown={e => {
-                  if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return
-                  if (showSlashMenu && slashOptions) {
-                    if (e.key === 'Escape') {e.preventDefault(); setSlashDismissed(true); return}
-                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                      e.preventDefault()
-                      setActiveSlash(value => (value + (e.key === 'ArrowDown' ? 1 : slashOptions.length - 1)) % slashOptions.length)
-                      return
-                    }
-                    if (e.key === 'Tab') {
-                      e.preventDefault()
-                      const picked = slashOptions[activeSlash] || slashOptions[0]
-                      if (picked) chooseSlashCommand(picked)
-                      return
-                    }
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault()
-                      const exact = parseSlashCommand(body)
-                      if (exact) {
-                        textarea.current?.clear()
-                        setBody(''); setInlineMentions([]); setSlashDismissed(true)
-                        void executeSlashCommand(exact)
-                      } else {
-                        const picked = slashOptions[activeSlash] || slashOptions[0]
-                        if (picked) chooseSlashCommand(picked)
-                      }
-                      return
-                    }
-                  }
-                  if (showMembers) {
-                    if (e.key === 'Escape') {e.preventDefault(); closeMembers(); return}
-                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {e.preventDefault(); setActiveMember(value => memberOptions.length ? (value + (e.key === 'ArrowDown' ? 1 : memberOptions.length - 1)) % memberOptions.length : 0); return}
-                    if (e.key === 'Enter' || e.key === 'Tab') {
-                      if (e.key === 'Tab' && !memberOptions[activeMember]) {closeMembers(); return}
-                      e.preventDefault(); if (memberOptions[activeMember]) chooseMember(memberOptions[activeMember]); return
-                    }
-                  }
-                  if (e.key === 'Escape' && showEmoji) {e.preventDefault(); setShowEmoji(false); return}
-                  if (e.key === 'Enter') {
-                    if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
-                      e.preventDefault()
-                      insertText('\n')
-                      return
-                    }
-                    e.preventDefault()
-                    void submit()
-                  }
-                }} />
+              {editorNode}
             </div>
 
             <div className="flex shrink-0 items-center gap-0.5 self-end pr-0.5">
               {busy && <Spinner className="mx-1.5 size-3.5 text-muted-foreground" />}
-              <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}>
+              <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={attachDisabled} onClick={() => input.current?.click()}>
                 <Paperclip className="size-[17px]" />
               </Button>
               <Button
@@ -1334,6 +1417,18 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               >
                 <Maximize2 className="size-[16px]" />
               </Button>
+              {canSendNow && (
+                <Button
+                  type="button"
+                  size="icon"
+                  aria-label={t('发送消息', 'Send message')}
+                  title={t('发送 (Enter)', 'Send (Enter)')}
+                  onClick={() => void submit()}
+                  className="ml-0.5 size-8 shrink-0 rounded-full bg-primary text-primary-foreground hover:bg-primary/90"
+                >
+                  <SendHorizontal className="size-[15px]" />
+                </Button>
+              )}
             </div>
           </div>
         </div>

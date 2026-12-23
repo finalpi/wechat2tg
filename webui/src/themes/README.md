@@ -81,17 +81,21 @@ Every plugin can reshape all major UI areas:
 | Frame & Nav | `frameStyle` | `'edge'` (edge-to-edge) \| `'floating'` (independent rounded cards) |
 | Frame & Nav | `railStyle` | `'neutral'` \| `'tinted'` |
 | Frame & Nav | `chrome` | `'flat'` \| `'frosted'` (backdrop blur + optional `--cf-ambient-bg`) |
+| Contacts | `contactHeaderStyle` | `'titled'` (centered title + search) \| `'compact'` (search + create inline) |
 | Contacts | `contactItemStyle` | `'card'` (rich multi-line) \| `'compact'` (single-line + accent bar) \| `'minimal'` (ultra-clean) |
 | Contacts | `contactFilterStyle` | `'tabs'` \| `'pills'` \| `'hidden'` |
 | Contacts | `unreadStyle` | `'pill'` (count badge) \| `'dot'` (minimal dot) |
-| Contacts | `avatarShape` | `'circle'` \| `'rounded'` |
+| Contacts | `avatarShape` | `'circle'` \| `'rounded'` (8px) \| `'square'` (4px) |
 | Chat & Messages | `headerStyle` | `'floating'` (pill) \| `'bar'` (classic full bar) \| `'minimal'` (slim bar) |
+| Chat & Messages | `composerStyle` | `'floating'` (pill) \| `'bar'` (flush send bar) \| `'panel'` (multi-line panel) \| `'card'` (elevated card) |
+| Chat & Messages | `bubbleShape` | `'tail'` (curved bottom tail) \| `'pointer'` (top-side triangle pointer) \| `'rounded'` \| `'sharp'` |
 | Chat & Messages | `messageLayout` | `'split'` (left/right) \| `'stream'` (unified left-aligned stream) |
 | Chat & Messages | `avatarVisibility` | `'both'` \| `'incoming'` (hide own avatar) \| `'none'` |
+| Chat & Messages | `avatarPosition` | `'bottom'` \| `'top'` |
 | Chat & Messages | `timestampStyle` | `'inline'` \| `'outside'` \| `'hover'` |
-| Chat & Messages | `bubbleShape` | `'tail'` \| `'rounded'` \| `'sharp'` |
+| Chat & Messages | `dayDividerStyle` | `'line'` \| `'pill'` \| `'plain'` |
+| Chat & Messages | `chatWallpaper` | `'none'` \| `'dots'` \| `'pattern'` \| `'aurora'` |
 | Chat & Messages | `timelineWidth` | `'full'` \| `'centered'` (820px reading column) |
-| Chat & Messages | `composerStyle` | `'floating'` \| `'docked'` \| `'card'` |
 | Global | `density` | `'compact'` \| `'comfortable'` \| `'spacious'` |
 
 ## Runtime JSON Theme Packs

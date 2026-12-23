@@ -470,10 +470,38 @@
     display: none;
   }
 
-  /* Bubble shape variants: tail (default) | rounded (tailless pill) | sharp (desktop square) */
-  [data-layout-bubble="rounded"] .wx-bubble-tail,
-  [data-layout-bubble="sharp"] .wx-bubble-tail {
+  /* Avatar vertical alignment: bottom (default Telegram/modern) | top (WeChat Desktop) */
+  [data-layout-avatar-pos="top"] .chat-message-group {
+    align-items: flex-start;
+  }
+  [data-layout-avatar-pos="top"] .chat-avatar-rail {
+    justify-content: flex-start;
+    padding-top: 2px;
+    padding-bottom: 0;
+  }
+  [data-layout-avatar-pos="top"] .chat-sticky-avatar {
+    align-self: flex-start;
+  }
+
+  /* Bubble shape variants: tail (Telegram curved) | pointer (WeChat side triangle) | rounded | sharp */
+  .wx-bubble-pointer {
     display: none;
+  }
+  [data-layout-bubble="rounded"] .wx-bubble-tail,
+  [data-layout-bubble="sharp"] .wx-bubble-tail,
+  [data-layout-bubble="pointer"] .wx-bubble-tail {
+    display: none;
+  }
+  [data-layout-bubble="pointer"] .wx-bubble-pointer {
+    display: block;
+  }
+  [data-layout-message="stream"] [data-slot="message"][data-outgoing="true"] .wx-bubble-pointer {
+    display: none;
+  }
+  [data-layout-bubble="pointer"] {
+    --cf-bubble-radius: 5px;
+    --cf-bubble-group-radius: 5px;
+    --cf-bubble-tail-radius: 5px;
   }
   [data-layout-bubble="rounded"] {
     --cf-bubble-tail-radius: var(--cf-bubble-radius, 16px);
@@ -484,9 +512,72 @@
     --cf-bubble-tail-radius: 5px;
   }
 
-  /* Avatar geometry: circle (default) | rounded (desktop rounded square) */
+  /* Avatar geometry: circle (default) | rounded (8px) | square (4px WeChat Desktop) */
   [data-layout-avatar="rounded"] [data-slot="wx-avatar"] {
     border-radius: 8px;
+  }
+  [data-layout-avatar="square"] [data-slot="wx-avatar"] {
+    border-radius: 4px;
+  }
+
+  /* Day divider styles: line (default) | pill (Telegram floating translucent pill) | plain (WeChat subtle tag) */
+  [data-layout-divider="pill"] [data-slot="marker"][data-variant="separator"]::before,
+  [data-layout-divider="pill"] [data-slot="marker"][data-variant="separator"]::after,
+  [data-layout-divider="plain"] [data-slot="marker"][data-variant="separator"]::before,
+  [data-layout-divider="plain"] [data-slot="marker"][data-variant="separator"]::after {
+    display: none;
+  }
+  [data-layout-divider="pill"] [data-slot="marker"][data-variant="separator"] [data-slot="marker-content"] {
+    padding: 3px 12px;
+    border-radius: 999px;
+    background: color-mix(in oklch, var(--cf-ink) 12%, transparent);
+    color: var(--cf-text-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    backdrop-filter: blur(6px);
+  }
+  .dark[data-layout-divider="pill"] [data-slot="marker"][data-variant="separator"] [data-slot="marker-content"] {
+    background: color-mix(in oklch, var(--cf-bg-elevated) 78%, transparent);
+    color: var(--cf-text-primary);
+  }
+  [data-layout-divider="plain"] [data-slot="marker"][data-variant="separator"] [data-slot="marker-content"] {
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: color-mix(in oklch, var(--cf-ink) 7%, transparent);
+    color: var(--cf-text-muted);
+    font-size: 11.5px;
+  }
+
+  /* Chat stage wallpaper: none | dots | pattern (Telegram subtle woven texture) | aurora */
+  [data-layout-wallpaper="dots"] .wx-chat-stage {
+    background-image: radial-gradient(color-mix(in oklch, var(--cf-ink) 10%, transparent) 1px, transparent 1px);
+    background-size: 18px 18px;
+  }
+  [data-layout-wallpaper="pattern"] .wx-chat-stage {
+    background-image:
+      radial-gradient(circle at 20% 25%, color-mix(in oklch, var(--cf-accent) 9%, transparent) 0%, transparent 48%),
+      radial-gradient(circle at 82% 76%, color-mix(in oklch, var(--cf-accent) 7%, transparent) 0%, transparent 52%),
+      repeating-linear-gradient(
+        45deg,
+        color-mix(in oklch, var(--cf-ink) 2.5%, transparent) 0px,
+        color-mix(in oklch, var(--cf-ink) 2.5%, transparent) 1px,
+        transparent 1px,
+        transparent 16px
+      ),
+      repeating-linear-gradient(
+        -45deg,
+        color-mix(in oklch, var(--cf-ink) 2%, transparent) 0px,
+        color-mix(in oklch, var(--cf-ink) 2%, transparent) 1px,
+        transparent 1px,
+        transparent 16px
+      );
+  }
+  [data-layout-wallpaper="aurora"] .wx-chat-stage {
+    background-image: var(
+      --cf-ambient-bg,
+      radial-gradient(circle at 18% 20%, color-mix(in oklch, var(--cf-accent) 14%, transparent) 0%, transparent 45%),
+      radial-gradient(circle at 85% 80%, color-mix(in oklch, var(--cf-accent) 10%, transparent) 0%, transparent 48%)
+    );
   }
 
   /* Timeline reading width: full (default) | centered (focused 820px reading column) */
@@ -552,30 +643,35 @@
     border-color: transparent;
   }
 
-  /* Composer styles: floating (default) | docked (flush bottom bar) | card (elevated detached box) */
-  [data-layout-composer="docked"] .wx-composer-shell {
-    border-top: 1px solid var(--cf-border);
-    background: var(--cf-header-bg, var(--cf-bg-elevated));
-    padding-top: 0.5rem;
-    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  /* Composer shell layout overrides: floating (default) | bar (Telegram flush bar) | panel (WeChat multi-line panel) | card */
+  [data-layout-composer="bar"] .wx-composer-shell,
+  [data-layout-composer="panel"] .wx-composer-shell {
+    padding: 0;
+    background: var(--cf-composer-bg, var(--cf-bg-elevated));
   }
-  [data-layout-composer="docked"] .wx-composer-capsule {
-    border-radius: 10px;
-    border-color: var(--cf-border);
+  [data-layout-composer="bar"] .wx-composer-inner,
+  [data-layout-composer="panel"] .wx-composer-inner {
+    gap: 0;
+  }
+  [data-layout-composer="bar"] .wx-composer-inner > :not(.wx-composer-bar):not(.wx-composer-panel),
+  [data-layout-composer="panel"] .wx-composer-inner > :not(.wx-composer-bar):not(.wx-composer-panel) {
+    margin-inline: 0.75rem;
+    margin-top: 0.375rem;
   }
   [data-layout-composer="card"] .wx-composer-shell {
-    padding-top: 0.5rem;
+    padding-top: 0.45rem;
     padding-bottom: max(0.85rem, env(safe-area-inset-bottom));
   }
-  [data-layout-composer="card"] .wx-composer-capsule {
-    border-radius: 14px;
-    border-color: var(--cf-border);
-    background: var(--cf-bg-elevated);
-    box-shadow: 0 3px 14px rgb(0 0 0 / 6%);
-    padding-block: 6px;
+  [data-layout-chrome="frosted"][data-layout-composer="bar"] .wx-composer-shell,
+  [data-layout-chrome="frosted"][data-layout-composer="panel"] .wx-composer-shell {
+    background: var(--cf-header-bg, var(--cf-bg-rail));
+    backdrop-filter: blur(20px) saturate(155%);
+    -webkit-backdrop-filter: blur(20px) saturate(155%);
   }
-  .dark [data-layout-composer="card"] .wx-composer-capsule {
-    box-shadow: 0 3px 16px rgb(0 0 0 / 28%);
+  [data-layout-chrome="frosted"] .wx-composer-bar,
+  [data-layout-chrome="frosted"] .wx-composer-panel,
+  [data-layout-chrome="frosted"] .wx-composer-card {
+    background: transparent;
   }
 
   /* Translucent frosted glass chrome + ambient backdrop */
@@ -609,11 +705,6 @@
     background: var(--cf-bg-elevated);
     backdrop-filter: blur(18px) saturate(150%);
     -webkit-backdrop-filter: blur(18px) saturate(150%);
-  }
-  [data-layout-chrome="frosted"][data-layout-composer="docked"] .wx-composer-shell {
-    background: var(--cf-header-bg, var(--cf-bg-rail));
-    backdrop-filter: blur(20px) saturate(155%);
-    -webkit-backdrop-filter: blur(20px) saturate(155%);
   }
 
   /* Ensure quotes, code blocks and links remain crisp inside solid-accent outgoing bubbles */

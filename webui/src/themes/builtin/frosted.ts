@@ -2,7 +2,7 @@ import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
   id: 'frosted',
-  order: 3,
+  order: 5,
   version: '1.0.0',
   author: 'builtin',
   name: {zh: '极光磨砂', en: 'Aurora Glass'},

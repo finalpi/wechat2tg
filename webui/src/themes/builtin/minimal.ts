@@ -2,7 +2,7 @@ import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
   id: 'minimal',
-  order: 1,
+  order: 3,
   version: '1.0.0',
   author: 'builtin',
   name: {zh: '极简留白', en: 'Minimal Air'},

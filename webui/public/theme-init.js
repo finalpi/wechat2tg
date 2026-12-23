@@ -36,13 +36,17 @@
               bubbleShape: 'data-layout-bubble',
               composerStyle: 'data-layout-composer',
               avatarShape: 'data-layout-avatar',
+              avatarPosition: 'data-layout-avatar-pos',
               chrome: 'data-layout-chrome',
               unreadStyle: 'data-layout-unread',
+              contactHeaderStyle: 'data-layout-contact-header',
               contactItemStyle: 'data-layout-contact-item',
               contactFilterStyle: 'data-layout-contact-filter',
               messageLayout: 'data-layout-message',
               avatarVisibility: 'data-layout-avatar-vis',
-              timestampStyle: 'data-layout-timestamp'
+              timestampStyle: 'data-layout-timestamp',
+              dayDividerStyle: 'data-layout-divider',
+              chatWallpaper: 'data-layout-wallpaper'
             };
             var lKeys = Object.keys(layoutMap);
             for (var j = 0; j < lKeys.length; j++) {

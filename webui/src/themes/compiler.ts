@@ -26,16 +26,20 @@ const LAYOUT_ENUMS = {
   headerStyle: ['floating', 'bar', 'minimal'] as const,
   timelineWidth: ['full', 'centered'] as const,
   density: ['compact', 'comfortable', 'spacious'] as const,
-  bubbleShape: ['tail', 'rounded', 'sharp'] as const,
-  composerStyle: ['floating', 'docked', 'card'] as const,
-  avatarShape: ['circle', 'rounded'] as const,
+  bubbleShape: ['tail', 'pointer', 'rounded', 'sharp'] as const,
+  composerStyle: ['floating', 'bar', 'panel', 'card'] as const,
+  avatarShape: ['circle', 'rounded', 'square'] as const,
+  avatarPosition: ['bottom', 'top'] as const,
   chrome: ['flat', 'frosted'] as const,
   unreadStyle: ['pill', 'dot'] as const,
+  contactHeaderStyle: ['titled', 'compact'] as const,
   contactItemStyle: ['card', 'compact', 'minimal'] as const,
   contactFilterStyle: ['tabs', 'pills', 'hidden'] as const,
   messageLayout: ['split', 'stream'] as const,
   avatarVisibility: ['both', 'incoming', 'none'] as const,
   timestampStyle: ['inline', 'outside', 'hover'] as const,
+  dayDividerStyle: ['line', 'pill', 'plain'] as const,
+  chatWallpaper: ['none', 'dots', 'pattern', 'aurora'] as const,
 }
 
 export function sanitizeCssValue(value: unknown): string | null {
@@ -72,7 +76,9 @@ export function sanitizeLayoutConfig(raw: unknown): ThemeLayoutConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
   const rec = raw as Record<string, unknown>
   const pick = <K extends keyof typeof LAYOUT_ENUMS>(key: K) => {
-    const val = rec[key]
+    let val = rec[key]
+    // Smoothly migrate legacy 'docked' composerStyle -> 'bar'
+    if (key === 'composerStyle' && val === 'docked') val = 'bar'
     if (typeof val === 'string' && (LAYOUT_ENUMS[key] as readonly string[]).includes(val)) {
       ;(out as Record<string, string>)[key] = val
     }
@@ -105,13 +111,17 @@ export function applyThemeLayoutToRoot(layout: ResolvedThemeLayout): void {
   root.setAttribute('data-layout-bubble', layout.bubbleShape)
   root.setAttribute('data-layout-composer', layout.composerStyle)
   root.setAttribute('data-layout-avatar', layout.avatarShape)
+  root.setAttribute('data-layout-avatar-pos', layout.avatarPosition)
   root.setAttribute('data-layout-chrome', layout.chrome)
   root.setAttribute('data-layout-unread', layout.unreadStyle)
+  root.setAttribute('data-layout-contact-header', layout.contactHeaderStyle)
   root.setAttribute('data-layout-contact-item', layout.contactItemStyle)
   root.setAttribute('data-layout-contact-filter', layout.contactFilterStyle)
   root.setAttribute('data-layout-message', layout.messageLayout)
   root.setAttribute('data-layout-avatar-vis', layout.avatarVisibility)
   root.setAttribute('data-layout-timestamp', layout.timestampStyle)
+  root.setAttribute('data-layout-divider', layout.dayDividerStyle)
+  root.setAttribute('data-layout-wallpaper', layout.chatWallpaper)
 }
 
 function formatBlock(selector: string, tokens: ThemeTokenMap): string {
