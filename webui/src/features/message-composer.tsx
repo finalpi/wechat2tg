@@ -15,7 +15,7 @@ import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Field, FieldLabel} from '@/components/ui/field'
 import {Attachment, AttachmentMedia, AttachmentContent, AttachmentTitle, AttachmentDescription, AttachmentActions} from '@/components/ui/attachment'
 import {ApiError} from '@/lib/api'
-import {messagesApi, messageError, type ChatMessage, type Contact, type Member, type SendMessage} from '@/lib/messages-api'
+import {messagesApi, messageError, type CachedSticker, type ChatMessage, type Contact, type Member, type SendMessage} from '@/lib/messages-api'
 import {
   matchSlashCommands,
   parseAiCommandArgs,
@@ -1027,6 +1027,43 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     />
   )
 
+  const sendSticker = useCallback(async (sticker: CachedSticker) => {
+    if (!online || busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
+    setError('')
+    const tempId = OPTIMISTIC_ID_BASE + (++optimisticSeq)
+    const optimistic: ChatMessage = {
+      id: tempId,
+      wxId: contact.wxId,
+      body: '',
+      direction: 'outgoing',
+      type: 'emoji',
+      status: 'sending',
+      timestamp: Math.floor(Date.now() / 1000),
+      attachmentId: sticker.attachmentId,
+      telegramStatus: 'none',
+    }
+    setShowEmoji(false)
+    onSending?.(optimistic)
+    try {
+      const row = await messagesApi.sendSticker(token, {
+        wxId: contact.wxId,
+        md5: sticker.md5,
+        requestId: createRequestId(),
+      })
+      onSent(row, tempId)
+      if (mounted.current) setFocusAfterSend(true)
+    } catch (e) {
+      onSendFailed?.(tempId)
+      if (mounted.current) setError(messageError(e))
+      onAuthError(e)
+    } finally {
+      busyRef.current = false
+      if (mounted.current) setBusy(false)
+    }
+  }, [online, contact.wxId, token, onSending, onSent, onSendFailed, onAuthError])
+
   const emojiAlign: 'left' | 'right' = composerStyle === 'bar' && !halfScreen ? 'right' : 'left'
 
   return <div ref={composer} className="wx-composer-shell relative shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 md:px-5 md:pb-4">
@@ -1043,9 +1080,12 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     <div className="wx-composer-inner relative flex w-full flex-col gap-2">
       {showEmoji && (
         <EmojiPicker
+          token={token}
+          online={online}
           align={emojiAlign}
           onClose={() => {setShowEmoji(false); textarea.current?.focus()}}
           onPick={text => {insertText(text); setShowEmoji(false)}}
+          onSendSticker={sendSticker}
         />
       )}
       {showSlashMenu && slashOptions && (

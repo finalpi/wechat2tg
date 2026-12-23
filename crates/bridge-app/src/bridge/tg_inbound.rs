@@ -2661,6 +2661,18 @@ impl Bridge {
         };
         let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|id| id > 0);
         crate::notify::wechat_delivery(confirmed);
+        if confirmed
+            && kind == "emoji"
+            && let Some(att_id) = attachment.as_deref()
+        {
+            let _ = bridge_webui::record_cached_sticker_from_attachment(
+                self.store.as_ref(),
+                att_id,
+                "telegram",
+                true,
+            )
+            .await;
+        }
         self.journal_telegram_with_failure(
             &binding,
             msg.message_id,

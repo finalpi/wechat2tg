@@ -137,6 +137,9 @@ pub trait BridgeStore: Send + Sync {
     async fn legacy_moments_targets(&self, scope: &str) -> Result<Vec<String>>;
     async fn inbox_next(&self, wxid: &str, after_id: i64, limit: i64) -> Result<Vec<InboxMessage>>;
     async fn list_tracked_after(&self, id: i64, limit: i64) -> Result<Vec<InboxMessage>>;
+    async fn list_recent_inbox_stickers(&self, _limit: i64) -> Result<Vec<InboxMessage>> {
+        Ok(Vec::new())
+    }
 
     /// Discovers the previously logged-in WeChat `wxid` from legacy `v6` `inbox` / `outbox`
     /// tables so switching from Node `v6` to Rust attaches with zero QR re-scan.

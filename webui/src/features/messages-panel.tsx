@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {BellOff, Info, PanelLeftClose, PanelLeftOpen, Pin, Undo2, Upload} from 'lucide-react'
+import {BellOff, Info, PanelLeftClose, PanelLeftOpen, Pin, Star, Undo2, Upload} from 'lucide-react'
 import {
   CfAiSparkle as Sparkles,
   CfAlert as AlertCircle,
@@ -316,6 +316,8 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
   const [location, setLocation] = useState<MessageLocation | null>(null)
   const [reload, setReload] = useState(0)
   const [busyIds, setBusyIds] = useState<Set<number>>(new Set())
+  const [savedStickerIds, setSavedStickerIds] = useState<Set<number>>(new Set())
+  const [savingStickerIds, setSavingStickerIds] = useState<Set<number>>(new Set())
   const [now, setNow] = useState(Date.now())
   const clockOffset = useRef(0)
   const generation = useRef(0)
@@ -488,6 +490,29 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
   const locate = useCallback((target: {id?: number; remoteId?: string}) => {
     void locateImpl.current(target)
   }, [])
+
+  const saveStickerFromMessage = useCallback(async (row: ChatMessage) => {
+    if (savingStickerIds.has(row.id)) return
+    setSavingStickerIds(prev => new Set(prev).add(row.id))
+    setError('')
+    try {
+      await messagesApi.saveStickerFromMessage(token, row.id)
+      if (mounted.current) {
+        setSavedStickerIds(prev => new Set(prev).add(row.id))
+      }
+    } catch (e) {
+      if (mounted.current) setError(messageError(e))
+      onAuthError(e)
+    } finally {
+      if (mounted.current) {
+        setSavingStickerIds(prev => {
+          const next = new Set(prev)
+          next.delete(row.id)
+          return next
+        })
+      }
+    }
+  }, [token, savingStickerIds, onAuthError])
 
   const action = async (row: ChatMessage, kind: 'sync' | 'revoke' | 'resend') => {
     if (actionIds.current.has(row.id)) return
@@ -796,6 +821,9 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
               const revoked = row.revokeStatus === 'revoked'
               const canQuote = !revoked && ['received', 'submitted'].includes(row.status) && Boolean(row.remoteId)
               const canSync = telegramEnabled && Boolean(row.telegramTracked) && ['failed', 'unknown', 'unverified', 'pending'].includes(row.telegramStatus) && ['received', 'submitted'].includes(row.status)
+              const canSaveSticker = !revoked && (row.type === 'emoji' || row.type === 'sticker')
+              const stickerSaved = savedStickerIds.has(row.id)
+              const stickerSaving = savingStickerIds.has(row.id)
               const canRevoke = Boolean(row.canRevoke) && (!row.revokeDeadline || row.revokeDeadline * 1000 > now + clockOffset.current)
               const frameless = !publication && isFramelessMessage(row)
               const inlineTimestamp = !publication && !frameless && isInlineTimestampMessage(row)
@@ -834,6 +862,22 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                     <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{labelOf(revokeLabelPairs, row.revokeStatus!)}</Badge>
                   )}
                   <MessageActions open={activeActionsRowId === row.id} onClose={() => setActiveActionsRowId(null)}>
+                    {canSaveSticker && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className={cn(
+                          'size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-amber-500',
+                          stickerSaved && 'text-amber-500',
+                        )}
+                        aria-label={stickerSaved ? t('已收藏到表情包', 'Saved to stickers') : t('收藏到表情包', 'Save to stickers')}
+                        title={stickerSaved ? t('已收藏到表情包', 'Saved to stickers') : t('收藏到表情包', 'Save to stickers')}
+                        disabled={stickerSaving}
+                        onClick={() => void saveStickerFromMessage(row)}
+                      >
+                        <Star className={cn('size-3.5', stickerSaved && 'fill-current')} />
+                      </Button>
+                    )}
                     {!revoked && <Button variant="ghost" size="icon" className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-primary" aria-label={t('问 AI', 'Ask AI')} title={t('针对这条消息问 AI（看图/读文档/起草回复）', 'Ask AI about this message')} onClick={() => askAiAboutMessage(row)}><Sparkles className="size-3.5" /></Button>}
                     {canQuote && <Button variant="ghost" size="icon" className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('引用回复', 'Reply')} title={t('引用回复', 'Reply')} onClick={() => setQuote(row)}><Reply className={cn('size-3.5', outgoing && messageLayout !== 'stream' && '-scale-x-100')} /></Button>}
                     {canRevoke && <Button variant="ghost" size="icon" className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('撤回', 'Recall')} title={t('撤回', 'Recall')} disabled={busyIds.has(row.id)} onClick={() => action(row, 'revoke')}><Undo2 className="size-3.5" /></Button>}

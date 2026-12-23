@@ -1926,11 +1926,13 @@ impl Bridge {
                 cdn_url,
                 encrypt_url,
                 aes_key,
+                width,
+                height,
+                xml,
                 tp_url,
                 tp_auth_key,
                 extern_url,
                 thumb_url,
-                ..
             } => {
                 match self
                     .wx
@@ -1948,7 +1950,29 @@ impl Bridge {
                     .await
                 {
                     Ok(bytes) if !bytes.is_empty() => {
-                        self.attach_media_to_inbox(inbox_row_id, &bytes).await;
+                        if let Some(att_id) =
+                            self.attach_media_to_inbox(inbox_row_id, &bytes).await
+                        {
+                            let xml_len = bridge_core::parse_sticker_xml(xml)
+                                .map(|p| p.len)
+                                .unwrap_or(0);
+                            let _ = bridge_webui::record_cached_sticker(
+                                self.store.as_ref(),
+                                bridge_webui::StickerRecordParams {
+                                    md5,
+                                    total_len: if xml_len > 0 { xml_len } else { bytes.len() },
+                                    attachment_id: &att_id,
+                                    bytes: &bytes,
+                                    width: *width,
+                                    height: *height,
+                                    label: None,
+                                    favorite: None,
+                                    source: "wechat",
+                                    wechat_md5_verified: !md5.trim().is_empty(),
+                                },
+                            )
+                            .await;
+                        }
                         let stem = if md5.is_empty() { &msg.new_msg_id } else { md5 };
                         let is_gif = bytes.starts_with(b"GIF8");
                         let is_webp = bytes.len() >= 12
@@ -3179,10 +3203,12 @@ impl Bridge {
         Ok(())
     }
 
-    pub(super) async fn attach_media_to_inbox(&self, inbox_id: Option<i64>, bytes: &[u8]) {
-        let Some(id) = inbox_id else {
-            return;
-        };
+    pub(super) async fn attach_media_to_inbox(
+        &self,
+        inbox_id: Option<i64>,
+        bytes: &[u8],
+    ) -> Option<String> {
+        let id = inbox_id?;
         if let Ok(Some(mut row)) = self.store.get_inbox_message(id).await {
             let kind = row.msg_type.as_deref().unwrap_or("file");
             let name = if kind == "file" {
@@ -3197,17 +3223,19 @@ impl Bridge {
                     Ok(id) => id,
                     Err(error) => {
                         warn!(%error,"could not persist inbound media");
-                        return;
+                        return None;
                     }
                 };
-            row.attachment_id = Some(att_id);
+            row.attachment_id = Some(att_id.clone());
             let _ = self.store.insert_inbox_message(&row).await;
             if let Some(wui) = &self.webui_state {
                 wui.publish_event(WebUiEvent::Message {
                     message: Box::new(row),
                 });
             }
+            return Some(att_id);
         }
+        None
     }
 
     pub(super) async fn record_inbox_message(

@@ -19,6 +19,7 @@ mod media;
 mod message_actions;
 mod messages;
 mod red_packets;
+pub(crate) mod stickers;
 mod voice_channels;
 use ai_automation::*;
 use ai_context::*;
@@ -30,6 +31,11 @@ use media::*;
 use message_actions::*;
 use messages::*;
 use red_packets::*;
+use stickers::*;
+pub use stickers::{
+    CachedSticker, StickerRecordParams, record_cached_sticker,
+    record_cached_sticker_from_attachment,
+};
 pub use messages::{extract_source_xml, select_transcript};
 pub(crate) use contacts::{V6ContactsQuery, handle_v6_contacts};
 pub(crate) use messages::inbox_to_chat_message;
@@ -141,6 +147,19 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         )
         .route("/media/{id}", get(handle_media_by_id))
         .route("/media/{id}/thumbnail", get(handle_media_thumbnail))
+        .route("/stickers", get(handle_stickers_list))
+        .route("/stickers/sync-history", post(handle_stickers_sync_history))
+        .route("/stickers/from-message/{id}", post(handle_sticker_from_message))
+        .route(
+            "/stickers/upload",
+            post(handle_sticker_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
+        .route("/stickers/send", post(handle_sticker_send))
+        .route(
+            "/stickers/{md5}",
+            patch(handle_sticker_patch).delete(handle_sticker_delete),
+        )
         .route("/moments", get(handle_moments_list))
         .route("/moments/saved", get(handle_moments_saved))
         .route("/moments/media", get(handle_moments_media_proxy))

@@ -1347,6 +1347,8 @@ fn assign_article_field(stack: &[String], val: &str, item: &mut OfficialArticleI
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ParsedSticker {
     pub md5: String,
+    #[serde(default)]
+    pub len: usize,
     pub cdn_url: String,
     pub encrypt_url: String,
     pub aes_key: String,
@@ -1378,6 +1380,7 @@ pub fn parse_sticker_xml(xml: &str) -> Option<ParsedSticker> {
                         let v = attr.unescape_value().unwrap_or_default().into_owned();
                         match k.as_str() {
                             "md5" => out.md5 = v,
+                            "len" => out.len = v.trim().parse().unwrap_or(0),
                             "cdnurl" => out.cdn_url = v,
                             "externurl" => out.extern_url = v,
                             "thumburl" => out.thumb_url = v,

@@ -961,6 +961,15 @@ impl BridgeStore for SqliteStore {
             .bind(id).bind(limit.clamp(1,1000)).fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(map_inbox).collect())
     }
+    async fn list_recent_inbox_stickers(&self, limit: i64) -> Result<Vec<InboxMessage>> {
+        let rows = sqlx::query(
+            "SELECT * FROM inbox WHERE type IN ('emoji', 'sticker') AND COALESCE(hidden,0)=0 ORDER BY id DESC LIMIT $1",
+        )
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(map_inbox).collect())
+    }
 
     async fn discover_legacy_v6_wxid(&self) -> Result<Option<String>> {
         if let Some(wxid) = self.get_kv("v6-wxid").await? {

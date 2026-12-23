@@ -346,6 +346,7 @@ dependencies = [
  "bridge-storage",
  "chrono",
  "futures-core",
+ "md-5",
  "quick-xml",
  "reqwest",
  "serde",

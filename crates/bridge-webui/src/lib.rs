@@ -3,7 +3,10 @@ pub use v6_api::ai_context::{
     call_ai_chat_completion, extract_reply_suggestions, infer_ai_task_mode,
     infer_model_supports_vision, model_supports_vision,
 };
-pub use v6_api::{cache_telegram_media, extract_source_xml, select_transcript};
+pub use v6_api::{
+    CachedSticker, StickerRecordParams, cache_telegram_media, extract_source_xml,
+    record_cached_sticker, record_cached_sticker_from_attachment, select_transcript,
+};
 mod compat;
 mod tencent_asr;
 pub use compat::{

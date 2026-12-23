@@ -547,6 +547,7 @@ pub(super) async fn submit_with_options(
         }
         Ok(SendReservation::Fresh) => {}
     }
+    let mut emoji_sent_bytes: Option<Vec<u8>> = None;
     let receipt = if let Some(media_send) = prepared_media {
         match media_send {
             PreparedMediaSend::Voice { silk, dur_ms } => {
@@ -556,10 +557,14 @@ pub(super) async fn submit_with_options(
                     .await
             }
             PreparedMediaSend::Emoji { bytes } => {
-                state
+                let res = state
                     .wx
                     .send_emoji_bytes(&session.wxid, req.wx_id.trim(), &bytes)
-                    .await
+                    .await;
+                if res.is_ok() {
+                    emoji_sent_bytes = Some(bytes);
+                }
+                res
             }
             PreparedMediaSend::Image { bytes } => {
                 state
@@ -641,6 +646,26 @@ pub(super) async fn submit_with_options(
         }
     };
     let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|n| n != 0);
+    if confirmed
+        && let (Some(bytes), Some(att_id)) = (emoji_sent_bytes.as_deref(), attachment_id.as_deref())
+    {
+        let _ = record_cached_sticker(
+            state.store.as_ref(),
+            StickerRecordParams {
+                md5: "",
+                total_len: bytes.len(),
+                attachment_id: att_id,
+                bytes,
+                width: 0,
+                height: 0,
+                label: None,
+                favorite: None,
+                source: "webui",
+                wechat_md5_verified: true,
+            },
+        )
+        .await;
+    }
 
     let self_name = if !session.nickname.trim().is_empty() {
         session.nickname.clone()

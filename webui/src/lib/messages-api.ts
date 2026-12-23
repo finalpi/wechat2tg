@@ -101,6 +101,21 @@ export function formatConversationPreview(contact: Pick<Contact, 'wxId' | 'name'
   return sender ? `${sender}: ${text}` : text
 }
 export interface MediaFile {id: string; name: string; kind: string; mime: string; size: number}
+export interface CachedSticker {
+  md5: string
+  totalLen: number
+  attachmentId: string
+  mime: string
+  width: number
+  height: number
+  label: string
+  favorite: boolean
+  source: string
+  wechatMd5Verified: boolean
+  useCount: number
+  createdAt: number
+  lastUsedAt: number
+}
 export interface TransferProgress {loaded: number; total: number | null; percent: number | null}
 export interface AiReplyResult {
   ok: boolean
@@ -556,6 +571,41 @@ export const messagesApi = {
   media: (token: string, id: number, signal?: AbortSignal) => request<MediaFile>(`/api/media/message/${id}`, token, {signal}),
   transcriptMedia: (token: string, id: number, path: string, attachment: string, signal?: AbortSignal) =>
     request<MediaFile>(`/api/media/transcript/${id}?${query({path, id: attachment})}`, token, {signal}),
+  stickers: (token: string, options?: {q?: string; filter?: 'all' | 'favorites' | 'recent'}, signal?: AbortSignal) => {
+    const params: Record<string, string> = {}
+    if (options?.q) params.q = options.q
+    if (options?.filter) params.filter = options.filter
+    const qs = query(params)
+    return request<{stickers: CachedSticker[]; total: number}>(`/api/stickers${qs ? `?${qs}` : ''}`, token, {signal, cache: 'no-store'})
+  },
+  syncStickersHistory: (token: string) =>
+    request<{ok: boolean; imported: number; total: number; stickers: CachedSticker[]}>('/api/stickers/sync-history', token, {method: 'POST', body: '{}'}),
+  saveStickerFromMessage: (token: string, messageId: number) =>
+    request<{ok: boolean; sticker: CachedSticker}>(`/api/stickers/from-message/${messageId}`, token, {method: 'POST', body: '{}'}),
+  uploadSticker: async (token: string, file: File, label = ''): Promise<{ok: boolean; sticker: CachedSticker}> => {
+    if (!file.size) throw new Error(tr('文件为空。', 'File is empty.'))
+    if (file.size > 5 * 1024 * 1024) throw new Error(tr('表情文件不能超过 5 MB。', 'Sticker cannot exceed 5 MB.'))
+    const params: Record<string, string> = {name: file.name}
+    if (label.trim()) params.label = label.trim()
+    return request<{ok: boolean; sticker: CachedSticker}>(
+      `/api/stickers/upload?${query(params)}`,
+      token,
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/octet-stream'},
+        body: file,
+      },
+    )
+  },
+  updateSticker: (token: string, md5: string, patch: {favorite?: boolean; label?: string}) =>
+    request<{ok: boolean; sticker: CachedSticker}>(`/api/stickers/${encodeURIComponent(md5)}`, token, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteSticker: (token: string, md5: string) =>
+    request<{ok: boolean; md5: string}>(`/api/stickers/${encodeURIComponent(md5)}`, token, {method: 'DELETE'}),
+  sendSticker: (token: string, body: {wxId: string; md5: string; requestId: string}) =>
+    request<ChatMessage>('/api/stickers/send', token, {method: 'POST', body: JSON.stringify(body)}),
   upload: (
     token: string,
     file: File,
@@ -777,6 +827,12 @@ const errors: Record<string, [string, string]> = {
   invalidSolitaire: ['用法：/solitaire 标题 | 首条内容 [| 尾注]', 'Usage: /solitaire title | first entry [| footer]'],
   solitaireRejected: ['微信拒绝了本次接龙请求，请检查内容后重试。', 'WeChat rejected the solitaire request. Please check the content and retry.'],
   invalidLocation: ['坐标无效，请使用：/location 纬度 经度 [名称] [地址]', 'Invalid coordinates. Use: /location lat lng [name] [address]'],
+  stickerNotFound: ['表情包不存在或已被移除。', 'Sticker not found or already removed.'],
+  notStickerMessage: ['该消息不是表情或图片，无法添加到表情包。', 'Only sticker or image messages can be saved to the sticker pack.'],
+  unsupportedStickerFormat: ['仅支持 GIF / PNG / JPG / WebP 格式的表情图片。', 'Only GIF, PNG, JPG, and WebP images are supported as stickers.'],
+  invalidMd5: ['表情标识格式无效。', 'Invalid sticker MD5.'],
+  emptyUpload: ['上传的文件为空。', 'Uploaded file is empty.'],
+  fileTooLarge: ['表情文件不能超过 5 MB。', 'Sticker cannot exceed 5 MB.'],
 }
 export function messageError(error: unknown) {
   if (error instanceof ApiError) {
