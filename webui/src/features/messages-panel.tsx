@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {Info, PanelLeftClose, PanelLeftOpen, Undo2, Upload} from 'lucide-react'
+import {BellOff, Info, PanelLeftClose, PanelLeftOpen, Pin, Undo2, Upload} from 'lucide-react'
 import {
   CfAiSparkle as Sparkles,
   CfAlert as AlertCircle,
@@ -28,6 +28,13 @@ import {AccountConnectDialog} from './account-connect-dialog'
 import {NotificationSettingsDialog} from './notification-settings'
 import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
 import {ChatInfoDrawer} from './chat-info-drawer'
+import {
+  ContactContextMenu,
+  ContactDangerConfirmDialog,
+  ContactRenameDialog,
+  blacklistKindForContact,
+  type ContactContextMenuState,
+} from './contact-context-menu'
 import {CommandPalette} from './command-palette'
 import {ThemePaletteDialog} from './theme-palette'
 import {MomentsPanel} from './moments-dialog'
@@ -69,6 +76,26 @@ import {tr, useI18n} from '@/lib/i18n'
 
 const OPTIMISTIC_ID_BASE = 9_000_000_000_000
 const CONTACTS_SWR_KEY = 'webui-contacts-swr-v1'
+const PINNED_CHATS_KEY = 'webui-pinned-chats-v1'
+
+function readPinnedChats(): string[] {
+  try {
+    const raw = localStorage.getItem(PINNED_CHATS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string' && Boolean(v)) : []
+  } catch {
+    return []
+  }
+}
+
+function writePinnedChats(wxIds: string[]) {
+  try {
+    localStorage.setItem(PINNED_CHATS_KEY, JSON.stringify(wxIds))
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
 
 function readCachedContacts(): Contact[] {
   try {
@@ -908,6 +935,14 @@ export function MessagesPanel({
   const [contacts, setContacts] = useState<Contact[]>(readCachedContacts)
   const [active, setActive] = useState<Contact | null>(null)
   const [unreadByWxId, setUnreadByWxId] = useState<Record<string, number>>({})
+  const [pinnedWxIds, setPinnedWxIds] = useState<string[]>(readPinnedChats)
+  const [blockedWxIds, setBlockedWxIds] = useState<Set<string>>(() => new Set())
+  const blockedWxIdsRef = useRef(blockedWxIds)
+  blockedWxIdsRef.current = blockedWxIds
+  const [blockBusyWxId, setBlockBusyWxId] = useState<string | null>(null)
+  const [contextMenu, setContextMenu] = useState<ContactContextMenuState | null>(null)
+  const [renameTarget, setRenameTarget] = useState<Contact | null>(null)
+  const [dangerTarget, setDangerTarget] = useState<{contact: Contact; action: 'quitGroup' | 'deleteFriend'} | null>(null)
   const [focused,setFocused] = useState(()=>localStorage.getItem('webui-chat-focus')==='true')
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [commandOpen, setCommandOpen] = useState(false)
@@ -1136,6 +1171,7 @@ export function MessagesPanel({
 
         const nApi = notifyRef.current
         if (!nApi) return
+        if (blockedWxIdsRef.current.has(wxId)) return
         const latest = incoming[incoming.length - 1]
         // Temporarily test with an empty notified set because we already gated ids above
         const allowed = shouldNotifyMessage({
@@ -1196,6 +1232,139 @@ export function MessagesPanel({
     queue.flush()
     return () => {controller.abort(); queue.dispose(); unsubscribe()}
   }, [token, reload, onAuthError, events])
+
+  useEffect(() => {
+    if (status?.demo || (status && !status.available)) {
+      setBlockedWxIds(new Set())
+      return
+    }
+    const controller = new AbortController()
+    const loadBlacklist = () => {
+      void messagesApi.blacklist(token, controller.signal).then(res => {
+        if (controller.signal.aborted) return
+        setBlockedWxIds(new Set((res.blacklist || []).map(item => item.wxid)))
+      }).catch(() => undefined)
+    }
+    loadBlacklist()
+    const unsubscribe = events.subscribe(event => {
+      if (event.event === 'ready') loadBlacklist()
+    })
+    return () => {controller.abort(); unsubscribe()}
+  }, [token, reload, status?.available, status?.demo, events])
+
+  const handleTogglePin = useCallback((contact: Contact) => {
+    setPinnedWxIds(prev => {
+      const next = prev.includes(contact.wxId)
+        ? prev.filter(id => id !== contact.wxId)
+        : [contact.wxId, ...prev]
+      writePinnedChats(next)
+      return next
+    })
+  }, [])
+
+  const handleToggleUnread = useCallback((contact: Contact) => {
+    setUnreadByWxId(prev => {
+      const next = {...prev}
+      if (next[contact.wxId]) {
+        delete next[contact.wxId]
+      } else {
+        next[contact.wxId] = 1
+      }
+      return next
+    })
+  }, [])
+
+  const handleOpenInfo = useCallback((contact: Contact) => {
+    selectContact(contact)
+    setDrawerOpen(true)
+  }, [selectContact])
+
+  const handleCopyWxId = useCallback((contact: Contact) => {
+    void navigator.clipboard?.writeText(contact.wxId).then(() => {
+      setRefreshFeedback({
+        kind: 'success',
+        message: tr('已复制 wxId：{id}', 'Copied wxId: {id}', {id: contact.wxId}),
+      })
+    }).catch(() => {
+      setRefreshFeedback({
+        kind: 'error',
+        message: tr('复制失败，请手动复制。', 'Copy failed. Please copy manually.'),
+      })
+    })
+  }, [])
+
+  const handleToggleBlock = useCallback(async (contact: Contact) => {
+    if (statusRef.current?.demo || blockBusyWxId) return
+    const wasBlocked = blockedWxIdsRef.current.has(contact.wxId)
+    setBlockBusyWxId(contact.wxId)
+    try {
+      if (wasBlocked) {
+        await messagesApi.removeBlacklist(token, contact.wxId)
+        setBlockedWxIds(prev => {
+          const next = new Set(prev)
+          next.delete(contact.wxId)
+          return next
+        })
+        setRefreshFeedback({
+          kind: 'success',
+          message: tr('已取消屏蔽「{name}」', 'Unblocked "{name}"', {name: contact.name || contact.wxId}),
+        })
+      } else {
+        await messagesApi.addBlacklist(token, {
+          wxid: contact.wxId,
+          name: contact.name || contact.nickname || contact.wxId,
+          kind: blacklistKindForContact(contact),
+          source: 'webui',
+        })
+        setBlockedWxIds(prev => {
+          const next = new Set(prev)
+          next.add(contact.wxId)
+          return next
+        })
+        setRefreshFeedback({
+          kind: 'success',
+          message: tr('已屏蔽「{name}」的消息（停止转发并静音）', 'Blocked "{name}" (forwarding & alerts muted)', {name: contact.name || contact.wxId}),
+        })
+      }
+    } catch (e) {
+      onAuthError(e)
+      setRefreshFeedback({kind: 'error', message: messageError(e)})
+    } finally {
+      setBlockBusyWxId(null)
+    }
+  }, [token, blockBusyWxId, onAuthError])
+
+  const handleContactRenamed = useCallback((wxId: string, newName: string) => {
+    setContacts(prev => prev.map(c => c.wxId === wxId ? {...c, name: newName} : c))
+    setActive(prev => prev && prev.wxId === wxId ? {...prev, name: newName} : prev)
+    events.emit({event: 'change', data: {type: 'contacts'}})
+  }, [events])
+
+  const handleContactRemoved = useCallback((wxId: string, notice?: string) => {
+    setContacts(prev => prev.filter(c => c.wxId !== wxId))
+    setActive(prev => prev?.wxId === wxId ? null : prev)
+    setDrawerOpen(open => activeRef.current?.wxId === wxId ? false : open)
+    setPinnedWxIds(prev => {
+      if (!prev.includes(wxId)) return prev
+      const next = prev.filter(id => id !== wxId)
+      writePinnedChats(next)
+      return next
+    })
+    setUnreadByWxId(prev => {
+      if (!prev[wxId]) return prev
+      const next = {...prev}
+      delete next[wxId]
+      return next
+    })
+    setBlockedWxIds(prev => {
+      if (!prev.has(wxId)) return prev
+      const next = new Set(prev)
+      next.delete(wxId)
+      return next
+    })
+    if (notice) setRefreshFeedback({kind: 'success', message: notice})
+    events.emit({event: 'change', data: {type: 'contacts'}})
+  }, [events])
 
   useEffect(() => {
     directoryCache.current.clear()
@@ -1333,9 +1502,18 @@ export function MessagesPanel({
     finally {moreBusyRef.current = false; if (generation === contactGeneration.current) setMoreBusy(false)}
   }
 
+  const pinnedSet = useMemo(() => new Set(pinnedWxIds), [pinnedWxIds])
+
   const renderContact = (contact:Contact)=>{
     const isSelected = active?.wxId===contact.wxId
+    const isContextTarget = contextMenu?.contact.wxId === contact.wxId
+    const isPinned = pinnedSet.has(contact.wxId)
+    const isBlocked = blockedWxIds.has(contact.wxId)
     const unread = unreadByWxId[contact.wxId] || 0
+    const openContext = (e: React.MouseEvent) => {
+      e.preventDefault()
+      setContextMenu({contact, x: e.clientX, y: e.clientY})
+    }
     if (view === 'directory') {
       return (
         <button
@@ -1347,18 +1525,26 @@ export function MessagesPanel({
             'flex min-h-[40px] w-full cursor-pointer select-none items-center gap-2.5 rounded-[10px] px-2.5 py-1.5 text-left transition-colors',
             isSelected
               ? 'bg-[var(--cf-message-bg)] font-medium text-foreground'
-              : 'text-foreground hover:bg-[var(--cf-message-bg)]/60',
+              : isContextTarget
+                ? 'bg-foreground/[0.06] text-foreground ring-1 ring-primary/40'
+                : 'text-foreground hover:bg-[var(--cf-message-bg)]/60',
           )}
           onClick={()=>selectContact(contact)}
+          onContextMenu={openContext}
         >
           <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} group={contact.kind==='group'} className="size-7 rounded-full" />
-          <span className={cn('truncate text-[13.5px] leading-snug text-foreground', isSelected ? 'font-semibold' : 'font-medium')}>{contact.name || contact.wxId}</span>
+          <span className={cn('min-w-0 flex-1 truncate text-[13.5px] leading-snug text-foreground', isSelected ? 'font-semibold' : 'font-medium')}>{contact.name || contact.wxId}</span>
+          {isBlocked && (
+            <span title={t('已屏蔽消息', 'Messages blocked')} className="shrink-0 text-muted-foreground/75">
+              <BellOff className="size-3.5" />
+            </span>
+          )}
         </button>
       )
     }
 
     const preview = splitConversationPreview(contact)
-    const mutedBadge = contact.kind === 'group' || isOfficialOrServiceContact(contact)
+    const mutedBadge = contact.kind === 'group' || isOfficialOrServiceContact(contact) || isBlocked
     const tag = contact.kind === 'group'
       ? {label: t('群聊', 'GROUP'), cls: 'bg-emerald-500/15 text-emerald-700 dark:bg-emerald-400/20 dark:text-emerald-300'}
       : contact.category === 'official'
@@ -1376,15 +1562,21 @@ export function MessagesPanel({
         key={contact.wxId}
         type="button"
         data-selected={isSelected ? 'true' : undefined}
+        data-pinned={isPinned ? 'true' : undefined}
         aria-pressed={isSelected}
         aria-label={contact.name || contact.wxId}
         className={cn(
           'wx-chat-row flex w-full cursor-pointer select-none items-center gap-3.5 rounded-[12px] px-2.5 text-left transition-[background-color,color,box-shadow] duration-150',
           isSelected
             ? 'text-[color:var(--cf-selection-fg)]'
-            : 'text-foreground hover:bg-foreground/[0.045]',
+            : isContextTarget
+              ? 'bg-foreground/[0.06] text-foreground ring-1 ring-primary/40'
+              : isPinned
+                ? 'bg-foreground/[0.025] text-foreground hover:bg-foreground/[0.055]'
+                : 'text-foreground hover:bg-foreground/[0.045]',
         )}
         onClick={()=>selectContact(contact)}
+        onContextMenu={openContext}
       >
         <ContactAvatar
           token={token}
@@ -1396,17 +1588,36 @@ export function MessagesPanel({
         />
         <span className="wx-chat-row-body flex min-h-[76px] min-w-0 flex-1 flex-col justify-center gap-0.5 border-b border-border/60 py-2.5">
           <span className="flex items-baseline justify-between gap-2">
-            <span className={cn('truncate text-[14px] font-semibold leading-[1.25]', isSelected ? 'text-[color:var(--cf-selection-fg)]' : 'text-foreground')}>
-              {contact.name || contact.wxId}
-            </span>
-            {contact.lastActivity>0 && (
-              <span className={cn('inline-flex shrink-0 items-center gap-0.5 text-[12px] leading-[1.25] tabular-nums', isSelected ? 'text-[color:var(--cf-selection-fg)] opacity-80' : 'text-muted-foreground')}>
-                {contact.lastDirection === 'outgoing' && (
-                  <Check className={cn('size-3 shrink-0', isSelected ? 'text-[color:var(--cf-selection-fg)] opacity-90' : 'text-primary')} />
-                )}
-                <span>{formatConversationTime(contact.lastActivity)}</span>
+            <span className="flex min-w-0 flex-1 items-center gap-1">
+              <span className={cn('truncate text-[14px] font-semibold leading-[1.25]', isSelected ? 'text-[color:var(--cf-selection-fg)]' : 'text-foreground')}>
+                {contact.name || contact.wxId}
               </span>
-            )}
+              {isBlocked && (
+                <span
+                  title={t('已屏蔽消息', 'Messages blocked')}
+                  aria-label={t('已屏蔽消息', 'Messages blocked')}
+                  className={cn('inline-flex shrink-0 items-center', isSelected ? 'text-[color:var(--cf-selection-fg)] opacity-75' : 'text-muted-foreground/75')}
+                >
+                  <BellOff className="size-3" />
+                </span>
+              )}
+            </span>
+            <span className={cn('inline-flex shrink-0 items-center gap-1 text-[12px] leading-[1.25] tabular-nums', isSelected ? 'text-[color:var(--cf-selection-fg)] opacity-80' : 'text-muted-foreground')}>
+              {isPinned && (
+                <Pin
+                  aria-label={t('已置顶', 'Pinned')}
+                  className={cn('size-3 shrink-0 rotate-45', isSelected ? 'text-[color:var(--cf-selection-fg)] opacity-85' : 'text-primary/80')}
+                />
+              )}
+              {contact.lastActivity>0 && (
+                <>
+                  {contact.lastDirection === 'outgoing' && (
+                    <Check className={cn('size-3 shrink-0', isSelected ? 'text-[color:var(--cf-selection-fg)] opacity-90' : 'text-primary')} />
+                  )}
+                  <span>{formatConversationTime(contact.lastActivity)}</span>
+                </>
+              )}
+            </span>
           </span>
           {preview.sender && !inlineSender && (
             <span className={cn('wx-chat-row-sender-line truncate text-[13px] font-medium leading-[1.3]', isSelected ? 'text-[color:var(--cf-selection-fg)] opacity-95' : 'text-foreground/90')}>
@@ -1492,7 +1703,17 @@ export function MessagesPanel({
     if (foldOfficialInChats && !query.trim() && isOfficialOrServiceContact(contact)) return false
     return true
   })
-  const contactRows = <>{loading?<div className="flex justify-center p-6"><Spinner /></div>:!visibleContacts.length?<Placeholder title={view==='directory'?t('暂无匹配的缓存记录', 'No cached matches'):chatFilter==='official'?t('暂无公众号与服务号', 'No official accounts'):t('暂无可见会话', 'No visible chats')} detail={chatFilter==='unread'?t('目前没有未读消息。', 'No unread messages.'):status?.directoryAvailable?undefined:t('联系人目录尚未加载。', 'Contact directory not loaded yet.')} />:view==='directory'?<LetterContacts contacts={visibleContacts} renderContact={renderContact} />:visibleContacts.map(renderContact)}
+  const orderedVisibleContacts = view === 'chats' && pinnedWxIds.length > 0
+    ? [...visibleContacts].sort((a, b) => {
+        const ai = pinnedWxIds.indexOf(a.wxId)
+        const bi = pinnedWxIds.indexOf(b.wxId)
+        if (ai !== -1 && bi !== -1) return ai - bi
+        if (ai !== -1) return -1
+        if (bi !== -1) return 1
+        return 0
+      })
+    : visibleContacts
+  const contactRows = <>{loading?<div className="flex justify-center p-6"><Spinner /></div>:!orderedVisibleContacts.length?<Placeholder title={view==='directory'?t('暂无匹配的缓存记录', 'No cached matches'):chatFilter==='official'?t('暂无公众号与服务号', 'No official accounts'):t('暂无可见会话', 'No visible chats')} detail={chatFilter==='unread'?t('目前没有未读消息。', 'No unread messages.'):status?.directoryAvailable?undefined:t('联系人目录尚未加载。', 'Contact directory not loaded yet.')} />:view==='directory'?<LetterContacts contacts={orderedVisibleContacts} renderContact={renderContact} />:orderedVisibleContacts.map(renderContact)}
     {hasMore && <Button variant="ghost" size="sm" className="mt-1 rounded-full text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy || loading || refreshing} onClick={more}>{moreBusy && <Spinner />} {t('更多会话', 'Load more')}</Button>}
   </>
   const liveBadge = <ConnectionBadge state={connection} />
@@ -1847,6 +2068,50 @@ export function MessagesPanel({
       onOpenPalette={() => setPaletteOpen(true)}
     />
     <ThemePaletteDialog themeSystem={themeSystem} open={paletteOpen} onOpenChange={setPaletteOpen} trigger={false} />
+    <ContactContextMenu
+      state={contextMenu}
+      pinned={Boolean(contextMenu && pinnedSet.has(contextMenu.contact.wxId))}
+      unread={contextMenu ? (unreadByWxId[contextMenu.contact.wxId] || 0) : 0}
+      blocked={Boolean(contextMenu && blockedWxIds.has(contextMenu.contact.wxId))}
+      blockBusy={Boolean(contextMenu && blockBusyWxId === contextMenu.contact.wxId)}
+      online={Boolean(status?.wechatOnline) && networkOnline}
+      demo={status?.demo}
+      onClose={() => setContextMenu(null)}
+      onTogglePin={handleTogglePin}
+      onToggleUnread={handleToggleUnread}
+      onOpenInfo={handleOpenInfo}
+      onRename={setRenameTarget}
+      onCopyWxId={handleCopyWxId}
+      onToggleBlock={contact => {void handleToggleBlock(contact)}}
+      onRequestDanger={(contact, action) => setDangerTarget({contact, action})}
+    />
+    <ContactRenameDialog
+      token={token}
+      contact={renameTarget}
+      onClose={() => setRenameTarget(null)}
+      onRenamed={(wxId, newName) => {
+        handleContactRenamed(wxId, newName)
+        setRefreshFeedback({
+          kind: 'success',
+          message: tr('已更新为「{name}」', 'Updated to "{name}"', {name: newName}),
+        })
+      }}
+      onAuthError={onAuthError}
+    />
+    <ContactDangerConfirmDialog
+      token={token}
+      target={dangerTarget}
+      onClose={() => setDangerTarget(null)}
+      onRemoved={(contact, action) => {
+        handleContactRemoved(
+          contact.wxId,
+          action === 'quitGroup'
+            ? tr('已退出群聊「{name}」', 'Left group "{name}"', {name: contact.name || contact.wxId})
+            : tr('已删除好友「{name}」', 'Deleted friend "{name}"', {name: contact.name || contact.wxId}),
+        )
+      }}
+      onAuthError={onAuthError}
+    />
     {!status?.demo && (
       <AccountConnectDialog
         open={accountOpen}
@@ -2183,16 +2448,8 @@ export function MessagesPanel({
             demo={status?.demo}
             onBack={back}
             onAuthError={onAuthError}
-            onRenamed={(wxId, newName) => {
-              setContacts(prev => prev.map(c => c.wxId === wxId ? {...c, name: newName} : c))
-              setActive(prev => prev && prev.wxId === wxId ? {...prev, name: newName} : prev)
-              events.emit({event: 'change', data: {type: 'contacts'}})
-            }}
-            onRemoved={wxId => {
-              setContacts(prev => prev.filter(c => c.wxId !== wxId))
-              setActive(prev => prev?.wxId === wxId ? null : prev)
-              events.emit({event: 'change', data: {type: 'contacts'}})
-            }}
+            onRenamed={handleContactRenamed}
+            onRemoved={wxId => handleContactRemoved(wxId)}
             focused={focused}
             onFocus={toggleFocus}
             drawerOpen={drawerOpen}
@@ -2213,17 +2470,8 @@ export function MessagesPanel({
               online={Boolean(status?.wechatOnline) && networkOnline}
               demo={status?.demo}
               onClose={() => setDrawerOpen(false)}
-              onRenamed={(wxId, newName) => {
-                setContacts(prev => prev.map(c => c.wxId === wxId ? {...c, name: newName} : c))
-                setActive(prev => prev && prev.wxId === wxId ? {...prev, name: newName} : prev)
-                events.emit({event: 'change', data: {type: 'contacts'}})
-              }}
-              onRemoved={wxId => {
-                setContacts(prev => prev.filter(c => c.wxId !== wxId))
-                setActive(prev => prev?.wxId === wxId ? null : prev)
-                setDrawerOpen(false)
-                events.emit({event: 'change', data: {type: 'contacts'}})
-              }}
+              onRenamed={handleContactRenamed}
+              onRemoved={wxId => handleContactRemoved(wxId)}
               onAuthError={onAuthError}
             />
           )}

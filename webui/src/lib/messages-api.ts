@@ -36,6 +36,16 @@ export interface Contact {
   unsyncedCount: number
 }
 
+export interface BlacklistEntry {
+  wxid: string
+  name: string
+  kind: number
+  note: string
+  source: string
+  created_at: number
+  updated_at: number
+}
+
 export function splitConversationPreview(contact: Pick<Contact, 'wxId' | 'name' | 'nickname' | 'kind' | 'lastActivity' | 'lastBody' | 'lastType' | 'lastDirection' | 'lastSenderName'>): {sender?: string; text: string} {
   const rawBody = (contact.lastBody || '').replace(/\s+/g, ' ').trim()
   const type = (contact.lastType || '').trim().toLowerCase()
@@ -477,6 +487,25 @@ export const messagesApi = {
     request<{wxId: string}>('/api/contacts/delete', token, {
       method: 'POST',
       body: JSON.stringify({wxId, confirm: true}),
+    }),
+  blacklist: (token: string, signal?: AbortSignal) =>
+    request<{blacklist: BlacklistEntry[]}>('/api/blacklist', token, {signal, cache: 'no-store'}),
+  addBlacklist: (token: string, entry: Pick<BlacklistEntry, 'wxid' | 'name' | 'kind'> & Partial<BlacklistEntry>) =>
+    request<{ok: boolean; entry: BlacklistEntry}>('/api/blacklist', token, {
+      method: 'POST',
+      body: JSON.stringify({
+        wxid: entry.wxid,
+        name: entry.name,
+        kind: entry.kind,
+        note: entry.note ?? '',
+        source: entry.source ?? 'webui',
+        created_at: entry.created_at ?? 0,
+        updated_at: entry.updated_at ?? 0,
+      }),
+    }),
+  removeBlacklist: (token: string, wxId: string) =>
+    request<{ok: boolean; deleted: boolean}>(`/api/blacklist/${encodeURIComponent(wxId)}`, token, {
+      method: 'DELETE',
     }),
   addFriendFromCard: (token: string, messageId: number, greeting = '') =>
     request<{ok: boolean; wxId: string; nickname?: string}>('/api/contacts/add-from-card', token, {
