@@ -802,7 +802,7 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                         ("script-src 'self'", "frame-ancestors 'none'")
                     };
                     let csp = format!(
-                        "default-src 'self'; {script_src}; frame-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
+                        "default-src 'self'; {script_src}; frame-src 'self' blob:; object-src 'self' blob:; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob:; base-uri 'none'; form-action 'self'; {frame_ancestors}"
                     );
                     if let Ok(val) = axum::http::HeaderValue::from_str(&csp) {
                         resp.headers_mut()

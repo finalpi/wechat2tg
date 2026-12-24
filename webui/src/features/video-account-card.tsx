@@ -7,6 +7,7 @@ import {Alert, AlertDescription} from '@/components/ui/alert'
 import {messagesApi, messageError, type ChatMessage, type MediaFile, type TransferProgress} from '@/lib/messages-api'
 import {createMediaQueue} from '@/lib/media-queue'
 import {findMessageViewport} from '@/lib/scroll-anchor'
+import {useContextMenuContributor, type ContextMenuItemSpec} from '@/lib/context-menu'
 import {useI18n} from '@/lib/i18n'
 import {ImagePreview} from './image-preview'
 
@@ -208,6 +209,35 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
         : ''
   const showProgressBar = busy && (stage === 'fetching' || stage === 'downloading')
 
+  useContextMenuContributor(host, () => {
+    if (!canPlay) return null
+    const items: ContextMenuItemSpec[] = []
+    if (busy) {
+      items.push({
+        id: 'va-cancel',
+        icon: <X className="size-4" />,
+        label: t('取消下载', 'Cancel download'),
+        onSelect: cancelMedia,
+      })
+      return {id: 'video-account', items}
+    }
+    if (!playing) {
+      items.push({
+        id: 'va-play',
+        icon: <Play className="size-4" />,
+        label: t('播放视频', 'Play video'),
+        onSelect: () => void loadMedia('open'),
+      })
+    }
+    items.push({
+      id: 'va-download',
+      icon: stage === 'saved' ? <Check className="size-4 text-success" /> : <Download className="size-4" />,
+      label: stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载视频号视频', 'Download Channels video'),
+      onSelect: () => void loadMedia('download'),
+    })
+    return {id: 'video-account', items}
+  })
+
   return (
     <div
       ref={host}
@@ -313,32 +343,18 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
             <Clapperboard className="size-3.5 shrink-0 text-amber-500" />
             <span className="truncate" title={nickname}>{nickname}</span>
           </span>
-          {canPlay && (
-            busy ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t('取消下载', 'Cancel download')}
-                title={t('取消', 'Cancel')}
-                onClick={cancelMedia}
-                className="size-7 shrink-0"
-              >
-                <X className="size-3.5" />
-              </Button>
-            ) : (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t('下载视频号视频', 'Download Channels video')}
-                title={stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载视频号视频', 'Download Channels video')}
-                onClick={() => void loadMedia('download')}
-                className="size-7 shrink-0"
-              >
-                {stage === 'saved' ? <Check className="size-3.5 text-success" /> : <Download className="size-3.5" />}
-              </Button>
-            )
+          {canPlay && busy && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t('取消下载', 'Cancel download')}
+              title={t('取消', 'Cancel')}
+              onClick={cancelMedia}
+              className="size-8 shrink-0 rounded-full opacity-75 transition-opacity hover:bg-foreground/10 hover:opacity-100"
+            >
+              <X className="size-4" />
+            </Button>
           )}
         </div>
         {((busy && playing) || stage === 'saved') && transferText && (

@@ -22,6 +22,7 @@ import {Spinner} from '@/components/ui/spinner'
 import {messagesApi, messageError, type Contact} from '@/lib/messages-api'
 import {isOfficialOrServiceContact} from '@/lib/chat-preferences'
 import {useI18n} from '@/lib/i18n'
+import {CLOSE_OTHER_CONTEXT_MENUS_EVENT, closeGlobalContextMenu} from '@/lib/context-menu'
 import {cn} from '@/lib/utils'
 
 const SYSTEM_WXIDS = new Set([
@@ -159,6 +160,7 @@ export function ContactContextMenu({
 
   useEffect(() => {
     if (!state) return
+    closeGlobalContextMenu()
     const onPointerDown = (event: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         onClose()
@@ -189,16 +191,19 @@ export function ContactContextMenu({
       onClose()
     }
     const onResize = () => onClose()
+    const onExternalClose = () => onClose()
 
     document.addEventListener('pointerdown', onPointerDown, true)
     document.addEventListener('keydown', onKeyDown)
     window.addEventListener('scroll', onScroll, true)
     window.addEventListener('resize', onResize)
+    window.addEventListener(CLOSE_OTHER_CONTEXT_MENUS_EVENT, onExternalClose)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true)
       document.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', onResize)
+      window.removeEventListener(CLOSE_OTHER_CONTEXT_MENUS_EVENT, onExternalClose)
     }
   }, [state, onClose])
 

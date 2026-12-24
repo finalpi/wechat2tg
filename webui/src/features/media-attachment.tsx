@@ -1,13 +1,19 @@
-import {memo, useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react'
-import {ImageIcon, Music} from 'lucide-react'
+import {memo, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {
-  CfCheck as Check,
-  CfDownload as Download,
-  CfFileText as FileText,
-  CfPlay as Play,
-  CfRefresh as RefreshCw,
-  CfRemove as X,
-} from '@/components/campfire-icons'
+  Check,
+  Copy,
+  Download,
+  Eye,
+  FileArchive,
+  FileCode2,
+  FileSpreadsheet,
+  FileText,
+  Music,
+  Play,
+  Presentation,
+  RefreshCw,
+  X,
+} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Spinner} from '@/components/ui/spinner'
 import {Progress, formatTransferProgress, formatTransferSize} from '@/components/ui/progress'
@@ -15,15 +21,18 @@ import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Attachment, AttachmentMedia, AttachmentContent, AttachmentTitle, AttachmentDescription, AttachmentActions} from '@/components/ui/attachment'
 import {messagesApi, messageError, type MediaFile, type TransferProgress} from '@/lib/messages-api'
 import {createMediaQueue} from '@/lib/media-queue'
+import {copyTextToClipboard, useContextMenuContributor, type ContextMenuItemSpec} from '@/lib/context-menu'
 import {
   evictCachedMediaUrl,
+  getCachedMediaBlob,
   getCachedMediaInfo,
   getCachedMediaUrl,
   isManagedMediaUrl,
   putCachedMediaBlob,
-  readPersistentMediaUrl,
+  readPersistentMediaBlob,
   setCachedMediaInfo,
 } from '@/lib/media-cache'
+import {canOfflinePreview, detectPreviewKind} from '@/lib/offline-file-preview'
 import {
   captureScrollAnchor,
   compensateScrollAnchor,
@@ -38,9 +47,14 @@ import {
 import {useI18n} from '@/lib/i18n'
 import {ImagePreview} from './image-preview'
 
+const FilePreviewDialog = lazy(() =>
+  import('./file-preview-dialog').then(m => ({default: m.FilePreviewDialog})),
+)
+
 const scheduleMedia = createMediaQueue(4, {lifo: true})
 
 type TransferStage = 'idle' | 'fetching' | 'downloading' | 'saved'
+type LoadAction = 'preview' | 'open' | 'download' | 'preview-file'
 
 export const MediaAttachment = memo(function MediaAttachment({token, messageId, title, kind, size, transcriptPath, attachmentId}: {
   token: string; messageId: number; title?: string; kind?: string; size?: number; transcriptPath?: string; attachmentId?: string
@@ -55,30 +69,38 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
     ? `/api/media/${encodeURIComponent(initialInfo.id)}/thumbnail`
     : ''
   const initialFileUrl = initialFilePath ? (getCachedMediaUrl(initialFilePath) || '') : ''
+  const initialFileBlob = initialFilePath ? getCachedMediaBlob(initialFilePath) : null
   const initialPosterUrl = initialPosterPath ? (getCachedMediaUrl(initialPosterPath) || '') : ''
   const info = useRef<MediaFile | null>(initialInfo)
   const urls = useRef({file: initialFileUrl, poster: initialPosterUrl})
+  const fileBlobRef = useRef<Blob | null>(initialFileBlob)
   const pendingAnchor = useRef<ScrollAnchorSnapshot | null>(null)
   const savedTimer = useRef<number | null>(null)
   const [media, setMedia] = useState<MediaFile | null>(initialInfo)
   const [url, setUrl] = useState(initialFileUrl)
+  const [fileBlob, setFileBlob] = useState<Blob | null>(initialFileBlob)
+  const [filePreviewOpen, setFilePreviewOpen] = useState(false)
+  const [imageViewerOpen, setImageViewerOpen] = useState(false)
   const [poster, setPoster] = useState(initialPosterUrl)
   const [fromCache, setFromCache] = useState(Boolean(initialFileUrl))
   const [dims, setDims] = useState<MediaDimensions | null>(() => getCachedMediaSize(cacheKey))
   const [busy, setBusy] = useState(false)
   const [stage, setStage] = useState<TransferStage>('idle')
   const [progress, setProgress] = useState<TransferProgress | null>(null)
-  const [activeAction, setActiveAction] = useState<'preview' | 'open' | 'download' | null>(null)
+  const [activeAction, setActiveAction] = useState<LoadAction | null>(null)
   const [playing, setPlaying] = useState(false)
   const [error, setError] = useState('')
   const [previewFailed, setPreviewFailed] = useState(false)
-  const lastAction = useRef<'preview' | 'open' | 'download'>('preview')
+  const lastAction = useRef<LoadAction>('preview')
+  const displayName = media?.name || title || ''
   const visual = ['image', 'emoji', 'video', 'voice'].includes(kind || '')
-  const isAudioName = /\.(mp3|wav|m4a|ogg|oga|opus|aac|flac|weba)$/i.test(media?.name || title || '')
+  const isAudioName = /\.(mp3|wav|m4a|ogg|oga|opus|aac|flac|weba)$/i.test(displayName)
   const image = media ? media.mime.startsWith('image/') && media.mime !== 'image/svg+xml' : kind === 'image' || kind === 'emoji'
   const video = media ? media.mime.startsWith('video/') : kind === 'video'
   const audio = media ? media.mime.startsWith('audio/') || isAudioName : ['audio', 'voice'].includes(kind || '') || isAudioName
   const previewable = image || video || audio
+  const filePreviewKind = detectPreviewKind(displayName, media?.mime)
+  const filePreviewable = !previewable && canOfflinePreview(displayName, media?.mime)
 
   useLayoutEffect(() => {
     const snapshot = pendingAnchor.current
@@ -106,13 +128,17 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
     setActiveAction(null)
   }, [])
 
-  const load = useCallback(async (action: 'preview' | 'open' | 'download') => {
+  const load = useCallback(async (action: LoadAction) => {
     if (controller.current) return
     if (action === 'download' && urls.current.file && info.current) {
       const link = document.createElement('a')
       link.href = urls.current.file; link.download = info.current.name
       document.body.append(link); link.click(); link.remove()
       markSaved()
+      return
+    }
+    if (action === 'preview-file' && fileBlobRef.current && urls.current.file) {
+      setFilePreviewOpen(true)
       return
     }
     lastAction.current = action
@@ -138,25 +164,30 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         if (action === 'preview' && !videoPreview && !imagePreview && !audioPreview) return
         const target = videoPreview ? 'poster' : 'file'
         const path = `/api/media/${encodeURIComponent(file.id)}${videoPreview ? '/thumbnail' : ''}`
-        if (!urls.current[target]) {
+        const needsBlob = action === 'preview-file' && !fileBlobRef.current
+        if (!urls.current[target] || needsBlob) {
           // Check L2 in-memory LRU and L3 CacheStorage before hitting the network.
-          const cachedUrl = await readPersistentMediaUrl(path)
+          const cached = await readPersistentMediaBlob(path)
           if (request.signal.aborted) return
-          if (cachedUrl) {
+          if (cached) {
             let measured = getCachedMediaSize(cacheKey)
             if (!videoPreview && imagePreview && !measured) {
-              measured = await decodeImageSize(cachedUrl, request.signal)
+              measured = await decodeImageSize(cached.url, request.signal)
               if (request.signal.aborted) return
               if (measured) setCachedMediaSize(cacheKey, measured)
             }
-            urls.current[target] = cachedUrl
+            urls.current[target] = cached.url
+            if (!videoPreview) {
+              fileBlobRef.current = cached.blob
+              setFileBlob(cached.blob)
+            }
             pendingAnchor.current = captureScrollAnchor(host.current)
             if (videoPreview) {
-              setPoster(cachedUrl); setPreviewFailed(false)
+              setPoster(cached.url); setPreviewFailed(false)
             } else {
               if (measured) setDims(measured)
               setFromCache(true)
-              setUrl(cachedUrl)
+              setUrl(cached.url)
             }
           } else {
             const totalHint = videoPreview ? undefined : file.size
@@ -180,6 +211,10 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
               if (measured) setCachedMediaSize(cacheKey, measured)
             }
             urls.current[target] = objectUrl
+            if (!videoPreview) {
+              fileBlobRef.current = blob
+              setFileBlob(blob)
+            }
             pendingAnchor.current = captureScrollAnchor(host.current)
             if (videoPreview) {
               setPoster(objectUrl); setPreviewFailed(false)
@@ -193,6 +228,9 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         if (action === 'open') {
           pendingAnchor.current = captureScrollAnchor(host.current)
           setPlaying(true)
+        }
+        if (action === 'preview-file') {
+          setFilePreviewOpen(true)
         }
         if (action === 'download') {
           const link = document.createElement('a')
@@ -226,10 +264,12 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
       ? `/api/media/${encodeURIComponent(cachedInfo.id)}/thumbnail`
       : ''
     const cachedFileUrl = cachedFilePath ? (getCachedMediaUrl(cachedFilePath) || '') : ''
+    const cachedFileBlob = cachedFilePath ? getCachedMediaBlob(cachedFilePath) : null
     const cachedPosterUrl = cachedPosterPath ? (getCachedMediaUrl(cachedPosterPath) || '') : ''
     info.current = cachedInfo; pendingAnchor.current = null
     urls.current = {file: cachedFileUrl, poster: cachedPosterUrl}
-    setMedia(cachedInfo); setUrl(cachedFileUrl); setPoster(cachedPosterUrl); setFromCache(Boolean(cachedFileUrl))
+    fileBlobRef.current = cachedFileBlob
+    setMedia(cachedInfo); setUrl(cachedFileUrl); setFileBlob(cachedFileBlob); setFilePreviewOpen(false); setPoster(cachedPosterUrl); setFromCache(Boolean(cachedFileUrl))
     setDims(getCachedMediaSize(cacheKey)); setPlaying(false); setError(''); setBusy(false); setPreviewFailed(false)
     setStage('idle'); setProgress(null); setActiveAction(null)
     const alreadyReady = Boolean(
@@ -261,7 +301,11 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
 
   const isEmoji = kind === 'emoji'
   const placeholderSize = dims ? fitPreviewDimensions(dims.width, dims.height, isEmoji) : null
-  const transferVerb = activeAction === 'download' ? t('下载中', 'Downloading') : t('加载中', 'Loading')
+  const transferVerb = activeAction === 'download'
+    ? t('下载中', 'Downloading')
+    : activeAction === 'preview-file'
+      ? t('准备预览', 'Preparing preview')
+      : t('加载中', 'Loading')
   const transferText = stage === 'fetching'
     ? t('正在从微信拉取…', 'Fetching from WeChat…')
     : stage === 'downloading'
@@ -270,12 +314,126 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         ? t('已开始保存', 'Saving started')
         : ''
   const showProgressBar = busy && (stage === 'fetching' || stage === 'downloading')
-  const download = busy && activeAction !== 'preview'
-    ? <Button variant="ghost" size="icon" aria-label={t('取消下载', 'Cancel download')} title={t('取消', 'Cancel')} onClick={cancelLoad}><X /></Button>
-    : <Button variant="ghost" size="icon" disabled={busy} aria-label={t('下载附件', 'Download attachment')} title={stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载附件', 'Download attachment')} onClick={() => void load('download')}>{stage === 'saved' ? <Check className="text-success" /> : <Download />}</Button>
+
+  useContextMenuContributor(host, () => {
+    const items: ContextMenuItemSpec[] = []
+    if (busy && activeAction !== 'preview') {
+      items.push({
+        id: 'media-cancel',
+        icon: <X className="size-4" />,
+        label: t('取消下载', 'Cancel download'),
+        onSelect: cancelLoad,
+      })
+      return {id: 'media-transfer', items}
+    }
+    if (image) {
+      if (url) {
+        items.push({
+          id: 'media-image-view',
+          icon: <Eye className="size-4" />,
+          label: t('查看大图', 'View image'),
+          onSelect: () => setImageViewerOpen(true),
+        })
+      }
+      items.push({
+        id: 'media-image-download',
+        icon: stage === 'saved' ? <Check className="size-4 text-success" /> : <Download className="size-4" />,
+        label: stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载图片', 'Download image'),
+        disabled: busy,
+        onSelect: () => void load('download'),
+      })
+      return {id: 'media-image', items}
+    }
+    if (video) {
+      if (!playing) {
+        items.push({
+          id: 'media-video-play',
+          icon: <Play className="size-4" />,
+          label: t('播放视频', 'Play video'),
+          disabled: busy,
+          onSelect: () => void load('open'),
+        })
+      }
+      items.push({
+        id: 'media-video-download',
+        icon: stage === 'saved' ? <Check className="size-4 text-success" /> : <Download className="size-4" />,
+        label: stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载视频', 'Download video'),
+        disabled: busy,
+        onSelect: () => void load('download'),
+      })
+      return {id: 'media-video', items}
+    }
+    if (audio) {
+      if (!url) {
+        items.push({
+          id: 'media-audio-play',
+          icon: <Play className="size-4" />,
+          label: t('播放音频', 'Play audio'),
+          disabled: busy,
+          onSelect: () => void load('open'),
+        })
+      }
+      items.push({
+        id: 'media-audio-download',
+        icon: stage === 'saved' ? <Check className="size-4 text-success" /> : <Download className="size-4" />,
+        label: stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载音频', 'Download audio'),
+        disabled: busy,
+        onSelect: () => void load('download'),
+      })
+      return {id: 'media-audio', items}
+    }
+    if (filePreviewable) {
+      items.push({
+        id: 'media-file-preview',
+        icon: <Eye className="size-4" />,
+        label: t('预览文件', 'Preview file'),
+        disabled: busy,
+        onSelect: () => void load('preview-file'),
+      })
+    }
+    items.push({
+      id: 'media-file-download',
+      icon: stage === 'saved' ? <Check className="size-4 text-success" /> : <Download className="size-4" />,
+      label: stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载文件', 'Download file'),
+      disabled: busy,
+      onSelect: () => void load('download'),
+    })
+    if (displayName) {
+      items.push({
+        id: 'media-file-copy-name',
+        icon: <Copy className="size-4" />,
+        label: t('复制文件名', 'Copy filename'),
+        onSelect: () => void copyTextToClipboard(displayName),
+      })
+    }
+    return {id: 'media-file', items}
+  })
+
+  const fileIcon = audio
+    ? <Music className="size-4" />
+    : filePreviewKind === 'xlsx' || filePreviewKind === 'csv' || filePreviewKind === 'tsv'
+      ? <FileSpreadsheet className="size-4" />
+      : filePreviewKind === 'pptx'
+        ? <Presentation className="size-4" />
+        : filePreviewKind === 'zip'
+          ? <FileArchive className="size-4" />
+          : filePreviewKind === 'json' || filePreviewKind === 'text' || filePreviewKind === 'markdown'
+            ? <FileCode2 className="size-4" />
+            : <FileText className="size-4" />
+
+  const handleCardPrimaryAction = () => {
+    if (busy) return
+    if (previewable) {
+      void load('open')
+    } else if (filePreviewable) {
+      void load('preview-file')
+    } else {
+      void load('download')
+    }
+  }
 
   return <div ref={host} data-slot="media-attachment" data-kind={kind} className="flex min-w-0 max-w-full flex-col gap-2">
-    {image && url && !error ? <ImagePreview url={url} name={media?.name || title || t('图片', 'Image')} emoji={isEmoji} intrinsicSize={dims} animateReveal={!fromCache} onError={() => {
+    {image && url && !error ? <ImagePreview url={url} name={media?.name || title || t('图片', 'Image')} emoji={isEmoji} intrinsicSize={dims} animateReveal={!fromCache} open={imageViewerOpen} onOpenChange={setImageViewerOpen} onError={() => {
         if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}`)
         pendingAnchor.current = captureScrollAnchor(host.current); setError(t('图片加载失败，请重试。', 'Failed to load image. Please retry.'))
       }} />
@@ -299,17 +457,6 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
               <button type="button" aria-label={t('播放 {name}', 'Play {name}', {name: title || t('视频', 'video')})} disabled={busy} onClick={() => void load('open')}
                 className="absolute inset-0 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
                 <span className="relative flex size-11 items-center justify-center rounded-full border border-white/25 bg-black/65 text-white shadow-sm transition-transform duration-150 hover:scale-105">{busy ? <Spinner className="text-white" /> : <Play className="ml-0.5 size-5 fill-current" />}</span>
-              </button>
-            )}
-            {!busy && (
-              <button
-                type="button"
-                aria-label={t('下载视频', 'Download video')}
-                title={stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载视频', 'Download video')}
-                onClick={e => {e.stopPropagation(); void load('download')}}
-                className="absolute bottom-2 right-2 z-10 flex size-8 items-center justify-center rounded-full border border-white/25 bg-black/60 text-white opacity-0 transition-opacity hover:bg-black/80 group-hover/video:opacity-100 focus-visible:opacity-100"
-              >
-                {stage === 'saved' ? <Check className="size-4 text-success" /> : <Download className="size-4" />}
               </button>
             )}
             {showProgressBar && activeAction !== 'preview' && (
@@ -345,10 +492,7 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
       </div>
       : audio && url && !error ? <div className="flex min-w-56 max-w-full flex-col gap-1.5">
         {(media?.name || title) && <span className="truncate text-[13px] font-medium text-foreground">{media?.name || title}</span>}
-        <div className="flex items-center gap-2">
-          <audio src={url} controls autoPlay={playing} preload="metadata" className="h-9 max-w-full flex-1" />
-          {download}
-        </div>
+        <audio src={url} controls autoPlay={playing} preload="metadata" className="h-9 max-w-full" />
         {stage === 'saved' && <span className="text-[11px] text-muted-foreground">{transferText}</span>}
       </div>
       : audio && busy && !error ? <div role="status" aria-label={transferText || t('正在加载音频', 'Loading audio')} className="flex w-52 max-w-full flex-col gap-1.5 text-xs text-muted-foreground">
@@ -356,38 +500,66 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         <Progress value={stage === 'downloading' ? progress?.percent : null} indeterminate={stage === 'fetching'} className="h-1" label={transferText} />
       </div>
       : <Attachment state={busy ? 'processing' : error ? 'error' : 'done'} className="w-full min-w-52 max-w-full gap-2.5 border-0 bg-transparent p-0">
-        <AttachmentMedia className="size-9 rounded-[8px] border border-border/70 bg-background/80 text-foreground/80">
-          {audio ? <Music className="size-4" /> : <FileText className="size-4" />}
-        </AttachmentMedia>
-        <AttachmentContent>
-          <AttachmentTitle className="line-clamp-2 whitespace-normal break-all text-[14px] font-medium leading-snug">{media?.name || title || t('附件', 'Attachment')}</AttachmentTitle>
-          <AttachmentDescription className="tabular-nums text-[12px]">
-            {busy || stage === 'saved'
-              ? transferText
-              : media?.size
-                ? formatTransferSize(media.size)
-                : size && size > 0
-                  ? formatTransferSize(size)
-                  : audio ? t('音频文件', 'Audio file') : previewable ? t('点击查看或下载', 'Click to view or download') : t('点击下载', 'Download')}
-          </AttachmentDescription>
-          {showProgressBar && (
-            <Progress
-              className="mt-1.5"
-              value={stage === 'downloading' ? progress?.percent : null}
-              indeterminate={stage === 'fetching'}
-              label={transferText}
-            />
-          )}
-        </AttachmentContent>
-        <AttachmentActions>
-          {download}
-          {previewable && !url && !error && !busy && (
-            <Button variant="ghost" size="sm" className="rounded-full" onClick={() => void load('open')}>
-              {audio ? <><Play className="size-3.5" /> {t('播放', 'Play')}</> : <><ImageIcon className="size-3.5" /> {t('查看', 'View')}</>}
+        <button
+          type="button"
+          disabled={busy}
+          onClick={handleCardPrimaryAction}
+          title={filePreviewable ? t('点击预览文件', 'Click to preview file') : previewable ? t('点击查看', 'Click to view') : t('点击下载', 'Click to download')}
+          className="flex min-w-0 flex-1 items-center gap-2.5 rounded-[8px] text-left transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
+        >
+          <AttachmentMedia className="size-9 rounded-[8px] border border-border/70 bg-background/80 text-foreground/80">
+            {fileIcon}
+          </AttachmentMedia>
+          <AttachmentContent>
+            <AttachmentTitle className="line-clamp-2 whitespace-normal break-all text-[14px] font-medium leading-snug">{displayName || t('附件', 'Attachment')}</AttachmentTitle>
+            <AttachmentDescription className="tabular-nums text-[12px]">
+              {busy || stage === 'saved'
+                ? transferText
+                : media?.size
+                  ? formatTransferSize(media.size)
+                  : size && size > 0
+                    ? formatTransferSize(size)
+                    : audio ? t('音频文件', 'Audio file') : filePreviewable ? t('点击预览或下载', 'Click to preview or download') : previewable ? t('点击查看或下载', 'Click to view or download') : t('点击下载', 'Download')}
+            </AttachmentDescription>
+            {showProgressBar && (
+              <Progress
+                className="mt-1.5"
+                value={stage === 'downloading' ? progress?.percent : null}
+                indeterminate={stage === 'fetching'}
+                label={transferText}
+              />
+            )}
+          </AttachmentContent>
+        </button>
+        {busy && activeAction !== 'preview' && (
+          <AttachmentActions className="gap-0.5">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-8 shrink-0 rounded-full opacity-75 transition-opacity hover:bg-foreground/10 hover:opacity-100"
+              aria-label={t('取消下载', 'Cancel download')}
+              title={t('取消', 'Cancel')}
+              onClick={cancelLoad}
+            >
+              <X className="size-4" />
             </Button>
-          )}
-        </AttachmentActions>
+          </AttachmentActions>
+        )}
       </Attachment>}
+    {filePreviewOpen && (
+      <Suspense fallback={null}>
+        <FilePreviewDialog
+          open={filePreviewOpen}
+          onOpenChange={setFilePreviewOpen}
+          name={displayName || t('附件', 'Attachment')}
+          mime={media?.mime}
+          size={media?.size || size}
+          blob={fileBlob}
+          url={url}
+          onDownload={() => void load('download')}
+        />
+      </Suspense>
+    )}
     {error && <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center gap-2"><span>{error}</span>
       <Button variant="ghost" size="sm" disabled={busy} onClick={() => {
         const retryAction = video ? (lastAction.current === 'download' ? 'download' : 'open') : lastAction.current || (visual ? 'preview' : 'open')
@@ -395,10 +567,10 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
           if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}/thumbnail`)
           if (urls.current.poster && !isManagedMediaUrl(urls.current.poster)) URL.revokeObjectURL(urls.current.poster)
           urls.current.poster = ''; setPoster('')
-        } else if (urls.current.file) {
+        } else if (urls.current.file || fileBlobRef.current) {
           if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}`)
-          if (!isManagedMediaUrl(urls.current.file)) URL.revokeObjectURL(urls.current.file)
-          urls.current.file = ''; setUrl(''); setPlaying(false)
+          if (urls.current.file && !isManagedMediaUrl(urls.current.file)) URL.revokeObjectURL(urls.current.file)
+          urls.current.file = ''; fileBlobRef.current = null; setUrl(''); setFileBlob(null); setPlaying(false)
         }
         void load(retryAction)
       }}><RefreshCw className="size-3" />{t('重试', 'Retry')}</Button>

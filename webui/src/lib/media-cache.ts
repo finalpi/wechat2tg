@@ -2,6 +2,7 @@ import type {MediaFile} from './messages-api'
 
 interface BlobCacheEntry {
   url: string
+  blob: Blob
   size: number
   mime: string
 }
@@ -55,6 +56,14 @@ export function getCachedMediaUrl(path: string): string | null {
   return hit.url
 }
 
+export function getCachedMediaBlob(path: string): Blob | null {
+  const hit = urlCache.get(path)
+  if (!hit) return null
+  urlCache.delete(path)
+  urlCache.set(path, hit)
+  return hit.blob
+}
+
 export function isManagedMediaUrl(url: string): boolean {
   return Boolean(url) && managedUrls.has(url)
 }
@@ -86,7 +95,7 @@ export function putCachedMediaBlob(path: string, blob: Blob, persist = true): st
   const size = blob.size || 0
   const shouldCacheMemory = size > 0 && size <= MAX_CACHEABLE_BLOB_BYTES
   if (shouldCacheMemory) {
-    urlCache.set(path, {url: objectUrl, size, mime: blob.type || ''})
+    urlCache.set(path, {url: objectUrl, blob, size, mime: blob.type || ''})
     managedUrls.add(objectUrl)
     totalCachedBytes += size
     while (urlCache.size > MAX_URL_ENTRIES || totalCachedBytes > MAX_URL_TOTAL_BYTES) {
@@ -119,9 +128,13 @@ export function putCachedMediaBlob(path: string, blob: Blob, persist = true): st
   return objectUrl
 }
 
-export async function readPersistentMediaUrl(path: string): Promise<string | null> {
-  const mem = getCachedMediaUrl(path)
-  if (mem) return mem
+export async function readPersistentMediaBlob(path: string): Promise<{url: string; blob: Blob} | null> {
+  const mem = urlCache.get(path)
+  if (mem) {
+    urlCache.delete(path)
+    urlCache.set(path, mem)
+    return {url: mem.url, blob: mem.blob}
+  }
   if (!canUseCacheStorage()) return null
   try {
     const cache = await window.caches.open(PERSISTENT_CACHE_NAME)
@@ -129,10 +142,16 @@ export async function readPersistentMediaUrl(path: string): Promise<string | nul
     if (!match) return null
     const blob = await match.blob()
     if (!blob.size) return null
-    return putCachedMediaBlob(path, blob, false)
+    const url = putCachedMediaBlob(path, blob, false)
+    return {url, blob}
   } catch {
     return null
   }
+}
+
+export async function readPersistentMediaUrl(path: string): Promise<string | null> {
+  const hit = await readPersistentMediaBlob(path)
+  return hit ? hit.url : null
 }
 
 export function clearMediaCache(): void {

@@ -28,6 +28,7 @@ import {
   type SlashCommandSpec,
 } from '@/lib/slash-commands'
 import {tr, useI18n} from '@/lib/i18n'
+import {appConfirm} from '@/lib/app-feedback'
 import {cn} from '@/lib/utils'
 import {ContactAvatar} from './message-content'
 import {EmojiPicker} from './emoji-picker'
@@ -1237,7 +1238,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         )}
       </div>}
       {error && <div className="wx-composer-meta"><Alert variant="destructive"><AlertDescription>{error}{pending && t(' 重试会使用同一请求，不会重新提交已受理的部分。', ' Retrying reuses the same request ID and will not duplicate accepted parts.')}</AlertDescription></Alert></div>}
-      {pending && <div className="wx-composer-meta"><Button variant="outline" size="sm" className="self-start rounded-[6px]" disabled={busy} onClick={() => {if (window.confirm(t('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？', 'Some parts may already be sent. Abandoning and resending may cause duplicates. Abandon anyway?'))) {attempt.current = null; draft.attempt = null; setFileProgress({}); setPending(false); setError('')}}}>{t('放弃重试', 'Abandon Retry')}</Button></div>}
+      {pending && <div className="wx-composer-meta"><Button variant="outline" size="sm" className="self-start rounded-[6px]" disabled={busy} onClick={() => {void appConfirm({title: t('放弃重试', 'Abandon Retry'), description: t('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？', 'Some parts may already be sent. Abandoning and resending may cause duplicates. Abandon anyway?'), confirmText: t('确认放弃', 'Abandon'), variant: 'destructive'}).then(ok => {if (ok) {attempt.current = null; draft.attempt = null; setFileProgress({}); setPending(false); setError('')}})}}>{t('放弃重试', 'Abandon Retry')}</Button></div>}
 
       {parsedDraftSlash && !showSlashMenu && (
         <div className="wx-composer-meta wx-pop-in flex items-center justify-between gap-2 rounded-[6px] border border-primary/25 bg-primary/8 px-2.5 py-1 text-[11px] text-muted-foreground">

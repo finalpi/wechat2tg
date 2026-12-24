@@ -31,6 +31,8 @@ import {usePwa} from '@/lib/use-pwa'
 import {useWorkspaceRoute,useWorkspaceViewport,editorsAllowReload} from '@/lib/workspace'
 import {telegramLaunch, loadTelegramSDK, connectTelegramAppearance, clearLaunchCredentials} from '@/lib/telegram-mini-app'
 import {useThemeSystem, type ThemeSystem} from '@/lib/theme-system'
+import {AppFeedbackProvider} from '@/lib/app-feedback'
+import {GlobalContextMenuProvider} from '@/lib/context-menu'
 import {useI18n} from '@/lib/i18n'
 import type {ComposerDraft} from '@/features/message-composer'
 import {Languages, MessageSquare} from 'lucide-react'
@@ -624,13 +626,21 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [token, expiresAt, logout])
 
-  if (!token) return launch.isMiniApp ? <MiniAppLogin blocked={miniBlocked} onAuthed={miniAuthed} /> : <Auth onAuthed={setToken} />
+  const content = !token
+    ? (launch.isMiniApp ? <MiniAppLogin blocked={miniBlocked} onAuthed={miniAuthed} /> : <Auth onAuthed={setToken} />)
+    : (
+      <Workspace
+        miniApp={launch.isMiniApp}
+        token={token}
+        themeSystem={themeSystem}
+        onLogout={logout}
+      />
+    )
   return (
-    <Workspace
-      miniApp={launch.isMiniApp}
-      token={token}
-      themeSystem={themeSystem}
-      onLogout={logout}
-    />
+    <AppFeedbackProvider>
+      <GlobalContextMenuProvider theme={themeSystem.theme} onToggleTheme={themeSystem.toggleTheme}>
+        {content}
+      </GlobalContextMenuProvider>
+    </AppFeedbackProvider>
   )
 }

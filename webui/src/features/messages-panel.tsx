@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {BellOff, Info, PanelLeftClose, PanelLeftOpen, Pin, Star, Undo2, Upload} from 'lucide-react'
+import {BellOff, Copy, Info, PanelLeftClose, PanelLeftOpen, Pin, Star, Undo2, Upload} from 'lucide-react'
 import {
   CfAiSparkle as Sparkles,
   CfAlert as AlertCircle,
@@ -70,6 +70,8 @@ import {MessageComposer, type ComposerDraft} from './message-composer'
 import {ContactDirectory,LetterContacts} from './contact-directory'
 import {OfficialAccountMenu} from './official-account-menu'
 import {DEFAULT_CHAT_PREFERENCES, isContactVisible, isOfficialOrServiceContact, type ChatPreferences} from '@/lib/chat-preferences'
+import {copyTextToClipboard, type ContextMenuContributor, type ContextMenuItemSpec} from '@/lib/context-menu'
+import {appConfirm} from '@/lib/app-feedback'
 import {loadTelegramSDK} from '@/lib/telegram-mini-app'
 import {tr, useI18n} from '@/lib/i18n'
 
@@ -517,8 +519,25 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     if (actionIds.current.has(row.id)) return
     const uncertain = ['unknown', 'unverified'].includes(row.revokeStatus === 'revoked' ? (row.revokeTelegramStatus || 'none') : row.telegramStatus)
     const uncertainRecall = row.revokeStatus === 'unknown'
-    if (kind === 'revoke' && !window.confirm(uncertainRecall ? t('上次撤回结果未知，确认再次尝试撤回？', 'Previous recall result is unknown. Retry recall anyway?') : t('撤回这条微信消息？', 'Recall this WeChat message?'))) return
-    if (kind === 'sync' && uncertain && !window.confirm(t('上次同步结果未知，重试可能产生重复消息。继续？', 'Previous sync status is unknown; retrying may duplicate messages. Continue?'))) return
+    if (kind === 'revoke') {
+      const ok = await appConfirm({
+        title: t('撤回消息', 'Recall Message'),
+        description: uncertainRecall
+          ? t('上次撤回结果未知，确认再次尝试撤回？', 'Previous recall result is unknown. Retry recall anyway?')
+          : t('撤回这条微信消息？', 'Recall this WeChat message?'),
+        confirmText: t('确认撤回', 'Recall'),
+        variant: 'destructive',
+      })
+      if (!ok) return
+    }
+    if (kind === 'sync' && uncertain) {
+      const ok = await appConfirm({
+        title: t('重新同步消息', 'Retry Sync'),
+        description: t('上次同步结果未知，重试可能产生重复消息，是否继续？', 'Previous sync status is unknown; retrying may duplicate messages. Continue?'),
+        confirmText: t('继续同步', 'Continue'),
+      })
+      if (!ok) return
+    }
     actionIds.current.add(row.id); setBusyIds(new Set(actionIds.current)); setError('')
     try {
       if (kind === 'resend') {
@@ -884,6 +903,76 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                   </MessageActions>
                 </>
               )
+              const rawCopyText = !revoked && row.type !== 'file' && row.type !== 'voice'
+                ? ((row.body && !row.body.trim().startsWith('<') ? row.body.trim() : '')
+                  || row.details?.title?.trim()
+                  || '')
+                : ''
+              const messageContextMenu: ContextMenuContributor = ctx => {
+                const items: ContextMenuItemSpec[] = []
+                if (!ctx.selectedText && rawCopyText) {
+                  items.push({
+                    id: 'msg-copy',
+                    icon: <Copy className="size-4" />,
+                    label: t('复制文字', 'Copy text'),
+                    onSelect: () => void copyTextToClipboard(rawCopyText),
+                  })
+                }
+                if (canQuote) {
+                  items.push({
+                    id: 'msg-quote',
+                    icon: <Reply className="size-4" />,
+                    label: t('引用回复', 'Reply'),
+                    onSelect: () => setQuote(row),
+                  })
+                }
+                if (!revoked) {
+                  items.push({
+                    id: 'msg-ai',
+                    icon: <Sparkles className="size-4" />,
+                    label: t('问 AI', 'Ask AI'),
+                    onSelect: () => askAiAboutMessage(row),
+                  })
+                }
+                if (canSaveSticker) {
+                  items.push({
+                    id: 'msg-save-sticker',
+                    icon: <Star className={cn('size-4', stickerSaved && 'fill-current text-amber-500')} />,
+                    label: stickerSaved ? t('已收藏到表情包', 'Saved to stickers') : t('收藏到表情包', 'Save to stickers'),
+                    disabled: stickerSaving,
+                    onSelect: () => void saveStickerFromMessage(row),
+                  })
+                }
+                if (canResend) {
+                  items.push({
+                    id: 'msg-resend',
+                    icon: <RefreshCw className="size-4" />,
+                    label: t('重新发送', 'Resend'),
+                    disabled: busyIds.has(row.id),
+                    onSelect: () => void action(row, 'resend'),
+                  })
+                }
+                if (canSync) {
+                  items.push({
+                    id: 'msg-sync',
+                    icon: <RefreshCw className="size-4" />,
+                    label: t('同步到 Telegram', 'Sync to Telegram'),
+                    disabled: busyIds.has(row.id),
+                    onSelect: () => void action(row, 'sync'),
+                  })
+                }
+                if (canRevoke) {
+                  items.push({
+                    id: 'msg-revoke',
+                    icon: <Undo2 className="size-4" />,
+                    label: t('撤回消息', 'Recall message'),
+                    danger: true,
+                    disabled: busyIds.has(row.id),
+                    onSelect: () => void action(row, 'revoke'),
+                  })
+                }
+                return items.length ? {id: 'message-actions', items} : null
+              }
               return <MessageScrollerItem key={row.id} messageId={String(row.id)}>
                 <ChatMessageCard
                   outgoing={outgoing}
@@ -897,6 +986,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                   animate={animatedRowIds.current.has(row.id) ? (outgoing ? 'sent' : 'received') : undefined}
                   actionsOpen={activeActionsRowId === row.id}
                   onToggleActions={() => setActiveActionsRowId(prev => prev === row.id ? null : row.id)}
+                  contextMenuContributor={messageContextMenu}
                   timestamp={<time dateTime={new Date(row.timestamp * 1000).toISOString()}>{time(row.timestamp)}</time>}
                   author={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || row.senderId || contact.name}
                   avatar={<ContactAvatar token={token} wxId={row.senderId || (!outgoing?contact.wxId:'')} name={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || contact.name} available={row.senderHasAvatar || (!outgoing && contact.hasAvatar) || (contact.kind==='group' && Boolean(row.senderId))} roomId={contact.kind==='group'?contact.wxId:undefined} />}

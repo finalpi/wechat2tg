@@ -7,11 +7,16 @@ import {fitPreviewDimensions, type MediaDimensions} from '@/lib/scroll-anchor'
 import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
-export function ImagePreview({url, name, emoji = false, intrinsicSize, animateReveal = false, onError}: {
-  url: string; name: string; emoji?: boolean; intrinsicSize?: MediaDimensions | null; animateReveal?: boolean; onError?: () => void
+export function ImagePreview({url, name, emoji = false, intrinsicSize, animateReveal = false, open: controlledOpen, onOpenChange, onError}: {
+  url: string; name: string; emoji?: boolean; intrinsicSize?: MediaDimensions | null; animateReveal?: boolean; open?: boolean; onOpenChange?: (open: boolean) => void; onError?: () => void
 }) {
   const {t} = useI18n()
-  const [open, setOpen] = useState(false)
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
+  const open = controlledOpen !== undefined ? controlledOpen : uncontrolledOpen
+  const setOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setUncontrolledOpen(next)
+    onOpenChange?.(next)
+  }
   const [zoom, setZoom] = useState(1)
   const [rotation, setRotation] = useState(0)
   const [pan, setPan] = useState({x: 0, y: 0})

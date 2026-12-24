@@ -1,6 +1,7 @@
-import {memo, type ReactNode} from 'react'
+import {memo, useRef, type ReactNode} from 'react'
 import {Message, MessageContent} from '@/components/ui/message'
 import {Bubble, BubbleContent} from '@/components/ui/bubble'
+import {useContextMenuContributor, type ContextMenuContributor} from '@/lib/context-menu'
 import {cn} from '@/lib/utils'
 
 /** Seamless Telegram/iMessage curved corner tail that inherits bubble fill, hover tint, and hairline border. */
@@ -67,6 +68,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   animate,
   actionsOpen = false,
   onToggleActions,
+  contextMenuContributor,
   timestamp,
   children,
   quote,
@@ -86,12 +88,15 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   animate?: 'sent' | 'received'
   actionsOpen?: boolean
   onToggleActions?: () => void
+  contextMenuContributor?: ContextMenuContributor
   timestamp?: ReactNode
   children: ReactNode
   quote?: ReactNode
   aside?: ReactNode
   footer?: ReactNode
 }) {
+  const cardRef = useRef<HTMLDivElement>(null)
+  useContextMenuContributor(cardRef, contextMenuContributor)
   const handleBubbleTap = (event: React.MouseEvent<HTMLElement>) => {
     if (!onToggleActions) return
     if (typeof window !== 'undefined' && window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) return
@@ -127,6 +132,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
         {publication ? (
           <div className="flex max-w-full items-center gap-1.5">
             <div
+              ref={cardRef}
               data-message-card
               className="flex w-full max-w-[min(86vw,25rem)] min-w-0 flex-col gap-2 rounded-[12px] bg-[var(--cf-message-bg)] px-3.5 py-2.5 text-foreground"
             >
@@ -162,6 +168,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   align={outgoing ? 'end' : 'start'}
                 >
                   <BubbleContent
+                    ref={cardRef}
                     layout={frameless ? 'frameless' : 'conversation'}
                     data-message-card
                     className="relative"

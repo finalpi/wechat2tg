@@ -31,6 +31,7 @@ import {Tabs, TabsContent, TabsList, TabsTrigger} from '@/components/ui/tabs'
 import {Textarea} from '@/components/ui/textarea'
 import {request} from '@/lib/api'
 import {tr, useI18n} from '@/lib/i18n'
+import {appConfirm} from '@/lib/app-feedback'
 import type {
   AutomationEvent,
   AutomationRule,
@@ -561,16 +562,28 @@ export function AutomationPanel({token}: {token: string}) {
       })
     }, enabled ? t('已开启', 'Enabled') : t('已关闭', 'Disabled'))
 
-  const deleteRule = (id: string) => {
-    if (!window.confirm(t('删除这条自动化规则？', 'Delete this automation rule?'))) return
+  const deleteRule = async (id: string) => {
+    const ok = await appConfirm({
+      title: t('删除自动化规则', 'Delete Rule'),
+      description: t('删除这条自动化规则后将无法恢复，确认删除？', 'Delete this automation rule?'),
+      confirmText: t('确认删除', 'Delete'),
+      variant: 'destructive',
+    })
+    if (!ok) return
     void runAction(async () => {
       await mutate({operation: 'deleteRule', id})
       if (editingRuleId === id) setEditorOpen(false)
     }, t('已删除', 'Deleted'))
   }
 
-  const rotateSecret = (id: string) => {
-    if (!window.confirm(t('轮换密钥后旧密钥将立即失效，确认继续？', 'Rotating will immediately invalidate the old secret. Continue?'))) return
+  const rotateSecret = async (id: string) => {
+    const ok = await appConfirm({
+      title: t('轮换 Webhook 密钥', 'Rotate Secret'),
+      description: t('轮换密钥后旧密钥将立即失效，确认继续？', 'Rotating will immediately invalidate the old secret. Continue?'),
+      confirmText: t('确认轮换', 'Rotate'),
+      variant: 'destructive',
+    })
+    if (!ok) return
     void runAction(async () => {
       await mutate({operation: 'rotateWebhookSecret', id})
     }, t('Webhook 密钥已更新', 'Webhook secret rotated'))
@@ -695,8 +708,14 @@ export function AutomationPanel({token}: {token: string}) {
       setFnDialogOpen(false)
     }, t('函数已保存并自动同步到关联规则', 'Function saved and synced to linked rules'))
 
-  const deleteReusableFunction = (id: string) => {
-    if (!window.confirm(t('删除这个可复用函数？', 'Delete this reusable function?'))) return
+  const deleteReusableFunction = async (id: string) => {
+    const ok = await appConfirm({
+      title: t('删除可复用函数', 'Delete Function'),
+      description: t('删除这个可复用函数后将无法恢复，确认删除？', 'Delete this reusable function?'),
+      confirmText: t('确认删除', 'Delete'),
+      variant: 'destructive',
+    })
+    if (!ok) return
     void runAction(async () => {
       await mutate({operation: 'deleteScript', id})
     }, t('函数已删除', 'Function deleted'))
