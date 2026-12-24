@@ -1,4 +1,5 @@
 import {flushSync} from 'react-dom'
+import {isMotionEnabled} from '@/lib/motion'
 
 export type ResolvedTheme = 'light' | 'dark'
 export type ThemePreference = 'system' | 'light' | 'dark'
@@ -274,14 +275,12 @@ export function runThemeTransition({
 
   triggerLightHaptic(trigger)
 
-  const prefersReducedMotion =
-    typeof window !== 'undefined' &&
-    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+  const motionDisabled = !isMotionEnabled()
 
   const doc = document as DocumentWithViewTransition
   const supportsViewTransition = typeof doc.startViewTransition === 'function'
 
-  if (prefersReducedMotion || !supportsViewTransition) {
+  if (motionDisabled || !supportsViewTransition) {
     applyDom(nextTheme)
     commitState()
     return true

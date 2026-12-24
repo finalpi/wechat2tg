@@ -893,11 +893,11 @@
     }
   }
 
-  /* Chat pane micro-interactions & animations */
+  /* Chat pane micro-interactions & spatial-continuity motion system */
   @keyframes wx-msg-in-sent {
     from {
       opacity: 0;
-      transform: translate3d(8px, 4px, 0) scale(0.985);
+      transform: translate3d(10px, 12px, 0) scale(0.96);
     }
     to {
       opacity: 1;
@@ -907,7 +907,7 @@
   @keyframes wx-msg-in-received {
     from {
       opacity: 0;
-      transform: translate3d(-8px, 4px, 0) scale(0.985);
+      transform: translate3d(-12px, 6px, 0) scale(0.97);
     }
     to {
       opacity: 1;
@@ -917,7 +917,7 @@
   @keyframes wx-chat-enter {
     from {
       opacity: 0;
-      transform: translate3d(0, 4px, 0);
+      transform: translate3d(0, 6px, 0);
     }
     to {
       opacity: 1;
@@ -927,11 +927,149 @@
   @keyframes wx-pop-in {
     from {
       opacity: 0;
-      transform: translate3d(0, 6px, 0) scale(0.985);
+      transform: translate3d(0, 6px, 0) scale(0.975);
     }
     to {
       opacity: 1;
       transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+  @keyframes wx-pop-out {
+    from {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: translate3d(0, 6px, 0) scale(0.975);
+    }
+  }
+  @keyframes wx-menu-in {
+    from {
+      opacity: 0;
+      transform: scale(0.93);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  @keyframes wx-menu-out {
+    from {
+      opacity: 1;
+      transform: scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: scale(0.93);
+    }
+  }
+  @keyframes wx-dialog-in {
+    from {
+      opacity: 0;
+      transform: translate3d(calc(-50% + var(--wx-from-x, 0px)), calc(-50% + var(--wx-from-y, 12px)), 0) scale(0.94);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(-50%, -50%, 0) scale(1);
+    }
+  }
+  @keyframes wx-dialog-out {
+    from {
+      opacity: 1;
+      transform: translate3d(-50%, -50%, 0) scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: translate3d(calc(-50% + var(--wx-from-x, 0px)), calc(-50% + var(--wx-from-y, 12px)), 0) scale(0.94);
+    }
+  }
+  @keyframes wx-overlay-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes wx-overlay-out {
+    from { opacity: 1; }
+    to { opacity: 0; }
+  }
+  @keyframes wx-drawer-right-in {
+    from {
+      opacity: 0;
+      transform: translate3d(28px, 0, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+  @keyframes wx-drawer-right-out {
+    from {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+    to {
+      opacity: 0;
+      transform: translate3d(28px, 0, 0);
+    }
+  }
+  @keyframes wx-sheet-up-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 10px, 0) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+  @keyframes wx-sheet-up-out {
+    from {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: translate3d(0, 10px, 0) scale(0.97);
+    }
+  }
+  @keyframes wx-tip-in {
+    from {
+      opacity: 0;
+      transform: translate3d(var(--wx-tip-x, 0px), var(--wx-tip-y, 5px), 0) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+  @keyframes wx-tip-out {
+    from {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: translate3d(var(--wx-tip-x, 0px), var(--wx-tip-y, 5px), 0) scale(0.96);
+    }
+  }
+  @keyframes wx-toast-in {
+    from {
+      opacity: 0;
+      transform: translate3d(-50%, -12px, 0) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(-50%, 0, 0) scale(1);
+    }
+  }
+  @keyframes wx-toast-out {
+    from {
+      opacity: 1;
+      transform: translate3d(-50%, 0, 0) scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: translate3d(-50%, -12px, 0) scale(0.96);
     }
   }
   @keyframes wx-media-reveal {
@@ -955,17 +1093,82 @@
 
   [data-slot="message"][data-animate="sent"] {
     transform-origin: right bottom;
-    animation: wx-msg-in-sent 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: wx-msg-in-sent 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
   [data-slot="message"][data-animate="received"] {
     transform-origin: left bottom;
-    animation: wx-msg-in-received 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: wx-msg-in-received 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
   .wx-chat-enter {
-    animation: wx-chat-enter 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: wx-chat-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
   .wx-pop-in {
-    animation: wx-pop-in 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: wx-pop-in 175ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-pop-out {
+    animation: wx-pop-out 140ms cubic-bezier(0.32, 0.72, 0, 1) both;
+    pointer-events: none;
+  }
+  .wx-menu-motion[data-phase="enter"] {
+    animation: wx-menu-in 165ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-menu-motion[data-phase="exit"] {
+    animation: wx-menu-out 130ms cubic-bezier(0.32, 0.72, 0, 1) both;
+    pointer-events: none;
+  }
+  .wx-dialog-overlay[data-state="open"] {
+    animation: wx-overlay-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-dialog-overlay[data-state="closed"] {
+    animation: wx-overlay-out 150ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+  .wx-dialog-surface[data-state="open"] {
+    animation: wx-dialog-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-dialog-surface[data-state="closed"] {
+    animation: wx-dialog-out 160ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+  .wx-drawer-right[data-phase="enter"] {
+    animation: wx-drawer-right-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-drawer-right[data-phase="exit"] {
+    animation: wx-drawer-right-out 170ms cubic-bezier(0.32, 0.72, 0, 1) both;
+    pointer-events: none;
+  }
+  .wx-sheet-up[data-phase="enter"] {
+    transform-origin: bottom center;
+    animation: wx-sheet-up-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-sheet-up[data-phase="exit"] {
+    transform-origin: bottom center;
+    animation: wx-sheet-up-out 140ms cubic-bezier(0.32, 0.72, 0, 1) both;
+    pointer-events: none;
+  }
+  .wx-tip-motion[data-phase="enter"] {
+    animation: wx-tip-in 145ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-tip-motion[data-phase="exit"] {
+    animation: wx-tip-out 115ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+  .wx-toast-motion[data-phase="enter"] {
+    animation: wx-toast-in 185ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-toast-motion[data-phase="exit"] {
+    animation: wx-toast-out 145ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+  .wx-collapse {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition: grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 165ms ease;
+  }
+  .wx-collapse[data-open="true"] {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+  .wx-collapse > .wx-collapse-inner {
+    overflow: hidden;
+    min-height: 0;
   }
   .wx-media-reveal {
     animation: wx-media-reveal 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -1000,15 +1203,41 @@
     box-shadow: 0 0 0 3px color-mix(in oklch, var(--primary) 12%, transparent);
   }
 
+  /* Master motion off switch — instant transitions with zero delay */
+  :root[data-motion="off"] *,
+  :root[data-motion="off"] *::before,
+  :root[data-motion="off"] *::after {
+    animation-duration: 0.001ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.001ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+  :root[data-motion="off"] [data-slot="spinner"],
+  :root[data-motion="off"] .animate-spin {
+    animation-duration: 1s !important;
+  }
+  :root[data-motion="off"] .wx-media-shimmer::after {
+    animation: none !important;
+  }
+
   @media (prefers-reduced-motion: reduce) {
-    [data-slot="message"][data-animate],
-    .wx-chat-enter,
-    .wx-pop-in,
-    .wx-media-reveal,
-    .wx-media-shimmer::after {
+    :root:not([data-motion="on"]) [data-slot="message"][data-animate],
+    :root:not([data-motion="on"]) .wx-chat-enter,
+    :root:not([data-motion="on"]) .wx-pop-in,
+    :root:not([data-motion="on"]) .wx-pop-out,
+    :root:not([data-motion="on"]) .wx-menu-motion,
+    :root:not([data-motion="on"]) .wx-dialog-overlay,
+    :root:not([data-motion="on"]) .wx-dialog-surface,
+    :root:not([data-motion="on"]) .wx-drawer-right,
+    :root:not([data-motion="on"]) .wx-sheet-up,
+    :root:not([data-motion="on"]) .wx-tip-motion,
+    :root:not([data-motion="on"]) .wx-toast-motion,
+    :root:not([data-motion="on"]) .wx-media-reveal,
+    :root:not([data-motion="on"]) .wx-media-shimmer::after {
       animation: none !important;
     }
-    .message-actions-content {
+    :root:not([data-motion="on"]) .message-actions-content {
       transform: none !important;
     }
   }

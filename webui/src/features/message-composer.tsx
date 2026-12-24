@@ -29,6 +29,7 @@ import {
 } from '@/lib/slash-commands'
 import {tr, useI18n} from '@/lib/i18n'
 import {appConfirm} from '@/lib/app-feedback'
+import {usePresence} from '@/lib/motion'
 import {cn} from '@/lib/utils'
 import {ContactAvatar} from './message-content'
 import {EmojiPicker} from './emoji-picker'
@@ -159,6 +160,11 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
   const [mentionTarget, setMentionTarget] = useState<MentionQuery | null>(null)
   const [activeMember, setActiveMember] = useState(0)
   const [showEmoji, setShowEmoji] = useState(false)
+  const emojiPresence = usePresence(showEmoji, 150)
+  const lastQuoteRef = useRef(quote)
+  if (quote) lastQuoteRef.current = quote
+  const quotePresence = usePresence(Boolean(quote), 190)
+  const displayQuote = quote || (quotePresence.mounted ? lastQuoteRef.current : null)
   const [halfScreen, setHalfScreen] = useState(false)
   const [slashDock, setSlashDock] = useState<SlashDockState | null>(null)
   const [slashDismissed, setSlashDismissed] = useState(false)
@@ -1079,18 +1085,19 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
 
     {/* Pluggable composer inner container (holds popovers & banners so everything aligns in both full and centered layouts) */}
     <div className="wx-composer-inner relative flex w-full flex-col gap-2">
-      {showEmoji && (
+      {emojiPresence.mounted && (
         <EmojiPicker
           token={token}
           online={online}
           align={emojiAlign}
+          phase={emojiPresence.phase}
           onClose={() => {setShowEmoji(false); textarea.current?.focus()}}
           onPick={text => {insertText(text); setShowEmoji(false)}}
           onSendSticker={sendSticker}
         />
       )}
       {showSlashMenu && slashOptions && (
-        <div className="wx-pop-in wx-popover-surface absolute bottom-full left-2 z-20 mb-2 flex max-h-72 w-96 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-[12px] border border-border bg-popover text-popover-foreground shadow-lg md:left-3" aria-label={t('快捷指令候选', 'Slash command suggestions')}>
+        <div data-phase="enter" style={{transformOrigin: 'left bottom'}} className="wx-sheet-up wx-popover-surface absolute bottom-full left-2 z-20 mb-2 flex max-h-72 w-96 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-[12px] border border-border bg-popover text-popover-foreground shadow-lg md:left-3" aria-label={t('快捷指令候选', 'Slash command suggestions')}>
           <header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
               <Terminal className="size-3.5 text-primary" /> {t('快捷指令（无需 Telegram）', 'Slash Commands (No Telegram needed)')}
@@ -1127,7 +1134,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           <p className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter / Tab 确认 · Esc 关闭', '↑ ↓ Select · Enter / Tab Confirm · Esc Close')}</p>
         </div>
       )}
-      {showMembers && <div className="wx-pop-in wx-popover-surface absolute bottom-full left-2 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-[12px] border border-border bg-popover text-popover-foreground shadow-lg md:left-3" aria-label={t('群成员候选', 'Group member suggestions')}>
+      {showMembers && <div data-phase="enter" style={{transformOrigin: 'left bottom'}} className="wx-sheet-up wx-popover-surface absolute bottom-full left-2 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-[12px] border border-border bg-popover text-popover-foreground shadow-lg md:left-3" aria-label={t('群成员候选', 'Group member suggestions')}>
         <header className="flex items-center gap-2 border-b border-border px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? t('搜索“{q}”', 'Searching "{q}"', {q: memberQuery}) : t('选择要 @ 的成员', 'Select member to mention')}</span><Button variant="ghost" size="icon" className="size-7 rounded-[6px]" aria-label={t('关闭成员候选', 'Close member list')} onClick={closeMembers}><X className="size-3.5" /></Button></header>
         <div id={listId} role="listbox" aria-label={t('群成员', 'Group members')} aria-busy={membersBusy} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
           {memberOptions.map((member, index) => <button key={member.wxId} id={`${listId}-${index}`} type="button" role="option" aria-selected={activeMember === index}
@@ -1172,13 +1179,17 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
 
       {!online && <div className="wx-composer-meta"><Alert><AlertDescription>{offlineReason || t('微信未连接，暂时无法发送。', 'WeChat is offline. Unable to send right now.')}</AlertDescription></Alert></div>}
 
-      {quote && (
-        <div className="wx-composer-meta wx-pop-in flex min-w-0 max-w-full items-center justify-between gap-2 rounded-[10px] border border-border bg-[var(--cf-message-bg)] py-1.5 pl-3 pr-1.5 text-xs text-muted-foreground">
-          <span className="min-w-0 truncate border-l-2 border-primary/60 pl-2">
-            <span className="font-medium text-foreground/85">{quote.senderDisplayName || quote.senderName || t('引用', 'Quote')}{t('：', ': ')}</span>
-            {quote.body || `[${quote.type}]`}
-          </span>
-          <Button variant="ghost" size="icon" className="size-6 shrink-0 rounded-full hover:bg-background" aria-label={t('取消引用', 'Clear quote')} disabled={locked} onClick={onClearQuote}><X className="size-3.5" /></Button>
+      {quotePresence.mounted && displayQuote && (
+        <div className="wx-composer-meta wx-collapse" data-open={Boolean(quote) ? 'true' : 'false'}>
+          <div className="wx-collapse-inner">
+            <div className="flex min-w-0 max-w-full items-center justify-between gap-2 rounded-[10px] border border-border bg-[var(--cf-message-bg)] py-1.5 pl-3 pr-1.5 text-xs text-muted-foreground">
+              <span className="min-w-0 truncate border-l-2 border-primary/60 pl-2">
+                <span className="font-medium text-foreground/85">{displayQuote.senderDisplayName || displayQuote.senderName || t('引用', 'Quote')}{t('：', ': ')}</span>
+                {displayQuote.body || `[${displayQuote.type}]`}
+              </span>
+              <Button variant="ghost" size="icon" className="size-6 shrink-0 rounded-full hover:bg-background" aria-label={t('取消引用', 'Clear quote')} disabled={locked} onClick={onClearQuote}><X className="size-3.5" /></Button>
+            </div>
+          </div>
         </div>
       )}
 

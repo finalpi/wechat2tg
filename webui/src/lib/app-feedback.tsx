@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/dialog'
 import {Button} from '@/components/ui/button'
 import {useI18n} from '@/lib/i18n'
+import {usePresence} from '@/lib/motion'
 import {cn} from '@/lib/utils'
 
 export interface ConfirmOptions {
@@ -130,7 +131,11 @@ function findTitleHost(node: EventTarget | null): HTMLElement | null {
  */
 function GlobalTooltipLayer() {
   const [tip, setTip] = useState<TooltipState | null>(null)
-  const [pos, setPos] = useState<{left: number; top: number} | null>(null)
+  const lastTipRef = useRef<TooltipState | null>(null)
+  if (tip) lastTipRef.current = tip
+  const {mounted: tipMounted, phase: tipPhase} = usePresence(Boolean(tip), 120)
+  const displayTip = tip || (tipMounted ? lastTipRef.current : null)
+  const [pos, setPos] = useState<{left: number; top: number; offsetX: number; offsetY: number} | null>(null)
   const tipRef = useRef<HTMLDivElement>(null)
   const suppressedRef = useRef<{el: HTMLElement; text: string; observer: MutationObserver} | null>(null)
   const timerRef = useRef<number | null>(null)
@@ -302,16 +307,10 @@ function GlobalTooltipLayer() {
   }, [clearTimer, hideTooltip, restoreSuppressed])
 
   useLayoutEffect(() => {
-    if (!tip || !tip.target.isConnected) {
-      setPos(null)
-      return
-    }
+    if (!tip || !tip.target.isConnected) return
     const el = tipRef.current
     const rect = tip.target.getBoundingClientRect()
-    if (rect.width === 0 && rect.height === 0) {
-      setPos(null)
-      return
-    }
+    if (rect.width === 0 && rect.height === 0) return
     const margin = 8
     const gap = 8
     const width = el?.offsetWidth || 120
@@ -319,39 +318,42 @@ function GlobalTooltipLayer() {
     const vw = window.innerWidth
     const vh = window.innerHeight
 
-    // Sidebar icon rail: place cleanly to the right of the icon
+    // Sidebar icon rail: place cleanly to the right of the icon (emerges from left, retracts back left)
     const isLeftRail = rect.left < 76 && rect.width <= 56 && rect.height <= 56
     if (isLeftRail && rect.right + gap + width + margin <= vw) {
       const left = rect.right + gap
       const top = Math.min(vh - height - margin, Math.max(margin, rect.top + (rect.height - height) / 2))
-      setPos({left, top})
+      setPos({left, top, offsetX: -6, offsetY: 0})
       return
     }
 
-    // Default: centered above target; flip below if near top edge
+    // Default: centered above target (rises from below, retracts back down); flip below if near top edge
     const preferTop = rect.top - gap - height >= margin
     const top = preferTop
       ? rect.top - gap - height
       : Math.min(vh - height - margin, rect.bottom + gap)
     const centeredLeft = rect.left + (rect.width - width) / 2
     const left = Math.min(Math.max(margin, vw - width - margin), Math.max(margin, centeredLeft))
-    setPos({left, top})
+    setPos({left, top, offsetX: 0, offsetY: preferTop ? 5 : -5})
   }, [tip])
 
-  if (!tip || typeof document === 'undefined') return null
+  if (!tipMounted || !displayTip || typeof document === 'undefined') return null
 
   return createPortal(
     <div
       ref={tipRef}
       role="tooltip"
+      data-phase={tipPhase}
       style={{
         left: pos ? `${pos.left}px` : '-9999px',
         top: pos ? `${pos.top}px` : '-9999px',
         visibility: pos ? 'visible' : 'hidden',
+        ['--wx-tip-x' as string]: `${pos?.offsetX ?? 0}px`,
+        ['--wx-tip-y' as string]: `${pos?.offsetY ?? 5}px`,
       }}
-      className="wx-pop-in wx-popover-surface pointer-events-none fixed z-[85] max-w-[280px] select-none rounded-[8px] border border-border/80 bg-popover px-2.5 py-1 text-[12px] font-medium leading-snug text-popover-foreground shadow-lg break-words"
+      className="wx-tip-motion wx-popover-surface pointer-events-none fixed z-[85] max-w-[280px] select-none rounded-[8px] border border-border/80 bg-popover px-2.5 py-1 text-[12px] font-medium leading-snug text-popover-foreground shadow-lg break-words"
     >
-      {tip.text}
+      {displayTip.text}
     </div>,
     document.body,
   )
@@ -361,6 +363,10 @@ export function AppFeedbackProvider({children}: {children: ReactNode}) {
   const {t} = useI18n()
   const [queue, setQueue] = useState<ActiveDialogRequest[]>([])
   const [toast, setToast] = useState<ToastMessage | null>(null)
+  const lastToastRef = useRef<ToastMessage | null>(null)
+  if (toast) lastToastRef.current = toast
+  const {mounted: toastMounted, phase: toastPhase} = usePresence(Boolean(toast), 150)
+  const displayToast = toast || (toastMounted ? lastToastRef.current : null)
   const toastTimer = useRef<number | null>(null)
 
   useEffect(() => {
@@ -465,15 +471,16 @@ export function AppFeedbackProvider({children}: {children: ReactNode}) {
         </Dialog>
       )}
 
-      {toast && typeof document !== 'undefined' && createPortal(
+      {toastMounted && displayToast && typeof document !== 'undefined' && createPortal(
         <div
           role="status"
           aria-live="polite"
-          className="wx-pop-in wx-popover-surface pointer-events-none fixed top-5 left-1/2 z-[90] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-border/80 bg-popover px-3.5 py-1.5 text-[12.5px] font-medium text-popover-foreground shadow-lg"
+          data-phase={toastPhase}
+          className="wx-toast-motion wx-popover-surface pointer-events-none fixed top-5 left-1/2 z-[90] flex items-center gap-1.5 rounded-full border border-border/80 bg-popover px-3.5 py-1.5 text-[12.5px] font-medium text-popover-foreground shadow-lg"
         >
-          {toast.tone === 'success' && <Check className="size-3.5 shrink-0 text-success" />}
-          {toast.tone === 'error' && <AlertTriangle className="size-3.5 shrink-0 text-destructive" />}
-          <span>{toast.text}</span>
+          {displayToast.tone === 'success' && <Check className="size-3.5 shrink-0 text-success" />}
+          {displayToast.tone === 'error' && <AlertTriangle className="size-3.5 shrink-0 text-destructive" />}
+          <span>{displayToast.text}</span>
         </div>,
         document.body,
       )}

@@ -10,6 +10,7 @@ import {ThemePaletteContent} from './theme-palette'
 import {categoryLabel, directoryCategories, type ChatPreferences} from '@/lib/chat-preferences'
 import type {ContactCategory} from '@/lib/messages-api'
 import type {ThemeSystem} from '@/lib/theme-system'
+import {useMotionEnabled} from '@/lib/motion'
 import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
@@ -27,6 +28,7 @@ export function ChatAppearance({
   onOpenVisualEditor?: () => void
 }) {
   const {locale, setLocale, t} = useI18n()
+  const [motionEnabled, setMotionEnabled] = useMotionEnabled()
   const [category, setCategory] = useState<ContactCategory | null>('person')
   const toggle = (id: ContactCategory) =>
     onChange({
@@ -70,6 +72,30 @@ export function ChatAppearance({
               English (en-US)
             </button>
           </div>
+        </CardContent>
+      </Card>
+      <Card className="rounded-[10px] border-border bg-card shadow-none">
+        <CardHeader className="pb-3">
+          <CardTitle>{t('界面动画', 'Interface Motion')}</CardTitle>
+          <CardDescription>{t('图片放大预览、弹窗、右键菜单、抽屉与消息流遵循「从哪里来、回哪里去」的克制空间过渡。', 'Restrained spatial transitions for image previews, dialogs, menus, drawers, and messages.')}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <label
+            htmlFor="toggle-interface-motion"
+            className="flex cursor-pointer items-center justify-between gap-3 rounded-[6px] border border-border bg-sidebar px-3.5 py-2.5"
+          >
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-foreground">{t('启用界面动画', 'Enable Interface Animations')}</p>
+              <p className="text-xs text-muted-foreground">
+                {t('关闭后所有动效与过渡立即归零，切换零延迟。', 'Turn off for instant transitions with zero animation delay.')}
+              </p>
+            </div>
+            <Switch
+              id="toggle-interface-motion"
+              checked={motionEnabled}
+              onCheckedChange={setMotionEnabled}
+            />
+          </label>
         </CardContent>
       </Card>
       {themeSystem && (

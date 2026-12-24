@@ -1,4 +1,5 @@
 import type {ChatMessage} from './messages-api'
+import {isMotionEnabled} from './motion'
 
 export interface MessageLocation {id: number}
 
@@ -9,7 +10,7 @@ export function findLoadedMessage(rows: ChatMessage[], target: {id?: number; rem
 
 /** One cancellable scroll/highlight cycle per click, including repeated clicks on the same message. */
 export function revealMessage(location: MessageLocation, viewport: HTMLElement, scrollToMessage: (id: string, options: {align: 'center'; behavior: ScrollBehavior}) => void) {
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const reducedMotion = !isMotionEnabled()
   let frame = 0, timer = 0, animation: Animation | undefined, highlighted: HTMLElement | null = null
   let disposed = false, arrived = false
   const highlight = () => {

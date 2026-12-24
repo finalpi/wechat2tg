@@ -151,6 +151,7 @@ export function EmojiPicker({
   token,
   online = true,
   align = 'left',
+  phase = 'enter',
   onPick,
   onSendSticker,
   onClose,
@@ -158,6 +159,7 @@ export function EmojiPicker({
   token: string
   online?: boolean
   align?: 'left' | 'right'
+  phase?: 'enter' | 'exit'
   onPick: (text: string) => void
   onSendSticker?: (sticker: CachedSticker) => Promise<void> | void
   onClose: () => void
@@ -310,9 +312,11 @@ export function EmojiPicker({
 
   return (
     <section
+      data-phase={phase}
       aria-label={t('表情与表情包', 'Emoji and sticker picker')}
+      style={{transformOrigin: align === 'right' ? 'right bottom' : 'left bottom'}}
       className={cn(
-        'wx-pop-in wx-popover-surface absolute bottom-full z-20 mb-2 flex w-[344px] max-w-[calc(100vw-1rem)] flex-col gap-2.5 rounded-[12px] border border-border bg-popover p-3 text-popover-foreground shadow-lg',
+        'wx-sheet-up wx-popover-surface absolute bottom-full z-20 mb-2 flex w-[344px] max-w-[calc(100vw-1rem)] flex-col gap-2.5 rounded-[12px] border border-border bg-popover p-3 text-popover-foreground shadow-lg',
         align === 'right' ? 'right-2 md:right-4' : 'left-2 md:left-3',
       )}
       onKeyDown={event => {

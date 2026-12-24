@@ -23,6 +23,7 @@ import {messagesApi, messageError, type Contact} from '@/lib/messages-api'
 import {isOfficialOrServiceContact} from '@/lib/chat-preferences'
 import {useI18n} from '@/lib/i18n'
 import {CLOSE_OTHER_CONTEXT_MENUS_EVENT, closeGlobalContextMenu} from '@/lib/context-menu'
+import {usePresence} from '@/lib/motion'
 import {cn} from '@/lib/utils'
 
 const SYSTEM_WXIDS = new Set([
@@ -135,27 +136,30 @@ export function ContactContextMenu({
   onRequestDanger: (contact: Contact, action: 'quitGroup' | 'deleteFriend') => void
 }) {
   const {t} = useI18n()
+  const lastStateRef = useRef<ContactContextMenuState | null>(null)
+  if (state) lastStateRef.current = state
+  const {mounted, phase} = usePresence(Boolean(state), 135)
+  const displayState = state || (mounted ? lastStateRef.current : null)
   const menuRef = useRef<HTMLDivElement>(null)
-  const [pos, setPos] = useState<{left: number; top: number} | null>(null)
+  const [pos, setPos] = useState<{left: number; top: number; origin: string} | null>(null)
 
   useLayoutEffect(() => {
-    if (!state) {
-      setPos(null)
-      return
-    }
+    if (!state) return
     const el = menuRef.current
     const margin = 8
     const width = el?.offsetWidth || 232
     const height = el?.offsetHeight || 280
     const maxLeft = Math.max(margin, window.innerWidth - width - margin)
     const maxTop = Math.max(margin, window.innerHeight - height - margin)
-    const left = state.x + width + margin > window.innerWidth
+    const flipX = state.x + width + margin > window.innerWidth
+    const flipY = state.y + height + margin > window.innerHeight
+    const left = flipX
       ? Math.max(margin, state.x - width)
       : Math.min(maxLeft, Math.max(margin, state.x))
-    const top = state.y + height + margin > window.innerHeight
+    const top = flipY
       ? Math.max(margin, state.y - height)
       : Math.min(maxTop, Math.max(margin, state.y))
-    setPos({left, top})
+    setPos({left, top, origin: `${flipX ? 'right' : 'left'} ${flipY ? 'bottom' : 'top'}`})
   }, [state])
 
   useEffect(() => {
@@ -207,9 +211,9 @@ export function ContactContextMenu({
     }
   }, [state, onClose])
 
-  if (!state || typeof document === 'undefined') return null
+  if (!mounted || !displayState || typeof document === 'undefined') return null
 
-  const {contact} = state
+  const {contact} = displayState
   const isGroup = isManageableGroupContact(contact)
   const isFriend = isRegularFriendContact(contact)
   const canEditWechat = online && !demo
@@ -230,14 +234,16 @@ export function ContactContextMenu({
     <div
       ref={menuRef}
       role="menu"
+      data-phase={phase}
       aria-label={t('会话操作菜单', 'Conversation actions')}
       onContextMenu={e => e.preventDefault()}
       style={{
-        left: pos ? `${pos.left}px` : `${state.x}px`,
-        top: pos ? `${pos.top}px` : `${state.y}px`,
+        left: pos ? `${pos.left}px` : `${displayState.x}px`,
+        top: pos ? `${pos.top}px` : `${displayState.y}px`,
+        transformOrigin: pos?.origin || 'left top',
         visibility: pos ? 'visible' : 'hidden',
       }}
-      className="wx-pop-in wx-popover-surface fixed z-50 min-w-[224px] max-w-[268px] select-none rounded-[12px] border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
+      className="wx-menu-motion wx-popover-surface fixed z-50 min-w-[224px] max-w-[268px] select-none rounded-[12px] border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
     >
       <div className="mb-1 flex items-center justify-between gap-2 border-b border-border/60 px-2.5 pb-1.5 pt-1">
         <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-foreground/90">

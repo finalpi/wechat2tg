@@ -30,6 +30,7 @@ export function ChatInfoDrawer({
   contact,
   online,
   demo,
+  phase = 'enter',
   onClose,
   onRenamed,
   onRemoved,
@@ -39,6 +40,7 @@ export function ChatInfoDrawer({
   contact: Contact
   online: boolean
   demo?: boolean
+  phase?: 'enter' | 'exit'
   onClose: () => void
   onRenamed?: (wxId: string, newName: string) => void
   onRemoved?: (wxId: string) => void
@@ -303,8 +305,9 @@ export function ChatInfoDrawer({
 
   return (
     <aside
+      data-phase={phase}
       aria-label={t('会话信息抽屉', 'Chat info drawer')}
-      className="wx-info-drawer hidden w-80 shrink-0 flex-col border-l border-border bg-background lg:flex"
+      className="wx-drawer-right wx-info-drawer hidden w-80 shrink-0 flex-col border-l border-border bg-background lg:flex"
     >
       <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
         <span className="truncate text-sm font-semibold text-foreground">

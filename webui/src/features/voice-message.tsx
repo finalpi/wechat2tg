@@ -488,9 +488,13 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
         </span>
       </div>
 
-      {transcript && showTranscript && (
-        <div className="mt-0.5 border-t border-current/20 pt-1.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words">
-          {transcript}
+      {transcript && (
+        <div className="wx-collapse" data-open={showTranscript ? 'true' : 'false'}>
+          <div className="wx-collapse-inner">
+            <div className="mt-0.5 border-t border-current/20 pt-1.5 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words">
+              {transcript}
+            </div>
+          </div>
         </div>
       )}
 

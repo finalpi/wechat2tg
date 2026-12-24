@@ -72,6 +72,7 @@ import {OfficialAccountMenu} from './official-account-menu'
 import {DEFAULT_CHAT_PREFERENCES, isContactVisible, isOfficialOrServiceContact, type ChatPreferences} from '@/lib/chat-preferences'
 import {copyTextToClipboard, type ContextMenuContributor, type ContextMenuItemSpec} from '@/lib/context-menu'
 import {appConfirm} from '@/lib/app-feedback'
+import {usePresence} from '@/lib/motion'
 import {loadTelegramSDK} from '@/lib/telegram-mini-app'
 import {tr, useI18n} from '@/lib/i18n'
 
@@ -1078,6 +1079,9 @@ export function MessagesPanel({
   const [dangerTarget, setDangerTarget] = useState<{contact: Contact; action: 'quitGroup' | 'deleteFriend'} | null>(null)
   const [focused,setFocused] = useState(()=>localStorage.getItem('webui-chat-focus')==='true')
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const drawerPresence = usePresence(drawerOpen, 180)
+  const filterTabsRef = useRef<HTMLDivElement>(null)
+  const [filterIndicator, setFilterIndicator] = useState<{left: number; width: number} | null>(null)
   const [commandOpen, setCommandOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [momentsView, setMomentsView] = useState(false)
@@ -1149,6 +1153,32 @@ export function MessagesPanel({
   const resizeList=(width:number)=>{const bounded=Math.min(420,Math.max(272,width));setListWidth(bounded);localStorage.setItem('webui-chat-list-width',String(bounded))}
   const [query, setQuery] = useState('')
   const [view,setView] = useState<'chats'|'directory'>('chats')
+
+  // Smooth sliding underline indicator for the chat filter tabs
+  useLayoutEffect(() => {
+    const host = filterTabsRef.current
+    if (!host) {
+      setFilterIndicator(null)
+      return
+    }
+    const measure = () => {
+      const activeBtn = host.querySelector<HTMLElement>(`[data-filter-tab="${chatFilter}"]`)
+      if (!activeBtn || activeBtn.offsetWidth === 0) {
+        setFilterIndicator(null)
+        return
+      }
+      const inset = Math.min(8, Math.floor(activeBtn.offsetWidth * 0.18))
+      setFilterIndicator({
+        left: activeBtn.offsetLeft + inset,
+        width: Math.max(16, activeBtn.offsetWidth - inset * 2),
+      })
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(host)
+    return () => ro.disconnect()
+  }, [chatFilter, view, listWidth, layout.contactFilterStyle])
   const [category,setCategory] = useState<ContactCategory|null>(null)
   useEffect(()=>{
     if(category && preferences.hiddenCategories.includes(category))setCategory(null)
@@ -2562,7 +2592,7 @@ export function MessagesPanel({
               </div>
             ) : (
               <Tabs value={chatFilter} onValueChange={v => setChatFilter(v as typeof chatFilter)} className="w-full">
-                <TabsList className="h-7 w-full gap-0.5 bg-transparent p-0" aria-label={t('会话筛选', 'Filter chats')}>
+                <TabsList ref={filterTabsRef} className="relative h-7 w-full gap-0.5 bg-transparent p-0" aria-label={t('会话筛选', 'Filter chats')}>
                   {([
                     ['all', t('全部', 'All')],
                     ['unread', t('未读', 'Unread')],
@@ -2574,11 +2604,21 @@ export function MessagesPanel({
                       key={value}
                       value={value}
                       data-filter-tab={value}
-                      className="relative h-7 flex-1 whitespace-nowrap rounded-none bg-transparent px-1 text-[12px] font-medium text-muted-foreground shadow-none outline-none transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-0 focus-visible:ring-offset-0 data-[state=active]:bg-transparent data-[state=active]:font-semibold data-[state=active]:text-primary data-[state=active]:shadow-none after:absolute after:inset-x-2 after:bottom-0 after:h-[2px] after:rounded-full after:bg-transparent data-[state=active]:after:bg-primary"
+                      className="relative h-7 flex-1 whitespace-nowrap rounded-none bg-transparent px-1 text-[12px] font-medium text-muted-foreground shadow-none outline-none transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-0 focus-visible:ring-offset-0 data-[state=active]:bg-transparent data-[state=active]:font-semibold data-[state=active]:text-primary data-[state=active]:shadow-none"
                     >
                       {label}
                     </TabsTrigger>
                   ))}
+                  {filterIndicator && (
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        transform: `translate3d(${filterIndicator.left}px, 0, 0)`,
+                        width: `${filterIndicator.width}px`,
+                      }}
+                      className="pointer-events-none absolute bottom-0 left-0 h-[2px] rounded-full bg-primary transition-[transform,width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+                    />
+                  )}
                 </TabsList>
               </Tabs>
             )
@@ -2637,12 +2677,13 @@ export function MessagesPanel({
             timestampStyle={layout.timestampStyle}
             composerStyle={layout.composerStyle}
           />
-          {drawerOpen && (
+          {drawerPresence.mounted && (
             <ChatInfoDrawer
               token={token}
               contact={contacts.find(contact => contact.wxId === active.wxId) || active}
               online={Boolean(status?.wechatOnline) && networkOnline}
               demo={status?.demo}
+              phase={drawerPresence.phase}
               onClose={() => setDrawerOpen(false)}
               onRenamed={handleContactRenamed}
               onRemoved={wxId => handleContactRemoved(wxId)}

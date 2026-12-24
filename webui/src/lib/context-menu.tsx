@@ -17,11 +17,13 @@ import {
   Moon,
   RefreshCw,
   Scissors,
+  Sparkles,
   Sun,
   TextSelect,
 } from 'lucide-react'
 import {useI18n} from '@/lib/i18n'
 import {appToast} from '@/lib/app-feedback'
+import {isMotionEnabled, setMotionEnabled, usePresence} from '@/lib/motion'
 import {cn} from '@/lib/utils'
 
 export const CLOSE_OTHER_CONTEXT_MENUS_EVENT = 'wx:close-other-context-menus'
@@ -254,8 +256,12 @@ export function GlobalContextMenuProvider({
 }) {
   const {t} = useI18n()
   const [state, setState] = useState<MenuState | null>(null)
+  const lastStateRef = useRef<MenuState | null>(null)
+  if (state) lastStateRef.current = state
+  const {mounted, phase} = usePresence(Boolean(state), 135)
+  const displayState = state || (mounted ? lastStateRef.current : null)
   const menuRef = useRef<HTMLDivElement>(null)
-  const [pos, setPos] = useState<{left: number; top: number} | null>(null)
+  const [pos, setPos] = useState<{left: number; top: number; origin: string} | null>(null)
   const themeRef = useRef({theme, onToggleTheme})
   themeRef.current = {theme, onToggleTheme}
   const tRef = useRef(t)
@@ -518,6 +524,16 @@ export function GlobalContextMenuProvider({
           onSelect: () => toggleTheme(),
         })
       }
+      const curMotion = isMotionEnabled()
+      fallbackItems.push({
+        id: 'app-toggle-motion',
+        icon: <Sparkles className="size-4" />,
+        label: curMotion ? tr('关闭界面动画', 'Disable animations') : tr('开启界面动画', 'Enable animations'),
+        onSelect: () => {
+          setMotionEnabled(!curMotion)
+          appToast(curMotion ? tr('已关闭界面动画', 'Animations disabled') : tr('已开启界面动画', 'Animations enabled'), 'success')
+        },
+      })
       fallbackItems.push({
         id: 'app-reload',
         icon: <RefreshCw className="size-4" />,
@@ -600,23 +616,22 @@ export function GlobalContextMenuProvider({
   }, [openForTarget])
 
   useLayoutEffect(() => {
-    if (!state) {
-      setPos(null)
-      return
-    }
+    if (!state) return
     const el = menuRef.current
     const margin = 8
     const width = el?.offsetWidth || 216
     const height = el?.offsetHeight || 200
     const maxLeft = Math.max(margin, window.innerWidth - width - margin)
     const maxTop = Math.max(margin, window.innerHeight - height - margin)
-    const left = state.x + width + margin > window.innerWidth
+    const flipX = state.x + width + margin > window.innerWidth
+    const flipY = state.y + height + margin > window.innerHeight
+    const left = flipX
       ? Math.max(margin, state.x - width)
       : Math.min(maxLeft, Math.max(margin, state.x))
-    const top = state.y + height + margin > window.innerHeight
+    const top = flipY
       ? Math.max(margin, state.y - height)
       : Math.min(maxTop, Math.max(margin, state.y))
-    setPos({left, top})
+    setPos({left, top, origin: `${flipX ? 'right' : 'left'} ${flipY ? 'bottom' : 'top'}`})
   }, [state])
 
   useEffect(() => {
@@ -669,23 +684,25 @@ export function GlobalContextMenuProvider({
   return (
     <>
       {children}
-      {state && typeof document !== 'undefined' && createPortal(
+      {mounted && displayState && typeof document !== 'undefined' && createPortal(
         <div
           ref={menuRef}
           role="menu"
+          data-phase={phase}
           aria-label={t('右键菜单', 'Context menu')}
           onContextMenu={e => {
             e.preventDefault()
             e.stopPropagation()
           }}
           style={{
-            left: pos ? `${pos.left}px` : `${state.x}px`,
-            top: pos ? `${pos.top}px` : `${state.y}px`,
+            left: pos ? `${pos.left}px` : `${displayState.x}px`,
+            top: pos ? `${pos.top}px` : `${displayState.y}px`,
+            transformOrigin: pos?.origin || 'left top',
             visibility: pos ? 'visible' : 'hidden',
           }}
-          className="wx-pop-in wx-popover-surface fixed z-[70] min-w-[200px] max-w-[268px] select-none rounded-[12px] border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
+          className="wx-menu-motion wx-popover-surface fixed z-[70] min-w-[200px] max-w-[268px] select-none rounded-[12px] border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
         >
-          {state.sections.map((section, sIdx) => (
+          {displayState.sections.map((section, sIdx) => (
             <div key={`${section.id}-${sIdx}`}>
               {sIdx > 0 && <div role="separator" className="my-1 h-px bg-border/60" />}
               {section.title && (

@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import { cn } from "@/lib/utils"
+import { computeDialogOriginOffset, getRecentOrigin } from "@/lib/motion"
 import { XIcon } from "lucide-react"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
 
@@ -39,7 +40,7 @@ function DialogOverlay({
     <DialogPrimitive.Overlay
       data-slot="dialog-overlay"
       className={cn(
-        "fixed inset-0 z-50 bg-black/50 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0",
+        "wx-dialog-overlay fixed inset-0 z-50 bg-black/50",
         className
       )}
       {...props}
@@ -51,17 +52,33 @@ function DialogContent({
   className,
   children,
   showCloseButton = true,
+  originMotion = true,
+  style,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
+  originMotion?: boolean
 }) {
+  const [originOffset] = React.useState(() =>
+    originMotion ? computeDialogOriginOffset(getRecentOrigin()) : { x: 0, y: 0 }
+  )
+  const mergedStyle = originMotion
+    ? ({
+        ...style,
+        "--wx-from-x": `${originOffset.x}px`,
+        "--wx-from-y": `${originOffset.y}px`,
+      } as React.CSSProperties)
+    : style
+
   return (
     <DialogPortal data-slot="dialog-portal">
       <DialogOverlay />
       <DialogPrimitive.Content
         data-slot="dialog-content"
+        style={mergedStyle}
         className={cn(
-          "fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-[10px] border border-border bg-background p-6 shadow-sm duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:max-w-lg",
+          "fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-[10px] border border-border bg-background p-6 shadow-sm outline-none sm:max-w-lg",
+          originMotion && "wx-dialog-surface",
           className
         )}
         {...props}
