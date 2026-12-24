@@ -931,11 +931,10 @@ mod tests {
         assert_eq!(rec.attachments.len(), 1);
         assert_eq!(rec.attachments[0].file_name, "2.jpg");
     }
-}
 
-#[test]
-fn direct_unescaped_recordxml_stays_nested_in_top_level_and_flattens_when_requested() {
-    let xml = r#"<recordinfo>
+    #[test]
+    fn direct_unescaped_recordxml_stays_nested_in_top_level_and_flattens_when_requested() {
+        let xml = r#"<recordinfo>
         <title>外层记录</title>
         <datalist>
             <dataitem datatype="17" dataid="outer-1">
@@ -955,21 +954,22 @@ fn direct_unescaped_recordxml_stays_nested_in_top_level_and_flattens_when_reques
             </dataitem>
         </datalist>
     </recordinfo>"#;
-    let top = parse_chat_record_top_level(xml);
-    assert_eq!(top.entries.len(), 1, "inner dataitem must not leak into top-level entries");
-    assert_eq!(top.nested_records.len(), 1, "level-1 direct <recordxml> must populate nested_records");
-    assert!(top.nested_records[0].raw_xml.contains("里面的消息"));
+        let top = parse_chat_record_top_level(xml);
+        assert_eq!(top.entries.len(), 1, "inner dataitem must not leak into top-level entries");
+        assert_eq!(top.nested_records.len(), 1, "level-1 direct <recordxml> must populate nested_records");
+        assert!(top.nested_records[0].raw_xml.contains("里面的消息"));
 
-    let flat = parse_chat_record(xml);
-    assert_eq!(flat.entries.len(), 2, "parse_chat_record must still flatten nested entries");
-    assert_eq!(flat.entries[1].body_html, "里面的消息");
-}
+        let flat = parse_chat_record(xml);
+        assert_eq!(flat.entries.len(), 2, "parse_chat_record must still flatten nested entries");
+        assert_eq!(flat.entries[1].body_html, "里面的消息");
+    }
 
-#[test]
-fn nested_records_keep_inner_attachments() {
-    let r = parse_chat_record(
-        r#"<recordinfo><dataitem datatype="17"><recordxml><![CDATA[<recordinfo><dataitem datatype="8"><datatitle>a.pdf</datatitle><cdndataurl>url</cdndataurl><cdndatakey>key</cdndatakey></dataitem></recordinfo>]]></recordxml></dataitem></recordinfo>"#,
-    );
-    assert_eq!(r.entries.len(), 2);
-    assert_eq!(r.attachments.len(), 1);
+    #[test]
+    fn nested_records_keep_inner_attachments() {
+        let r = parse_chat_record(
+            r#"<recordinfo><dataitem datatype="17"><recordxml><![CDATA[<recordinfo><dataitem datatype="8"><datatitle>a.pdf</datatitle><cdndataurl>url</cdndataurl><cdndatakey>key</cdndatakey></dataitem></recordinfo>]]></recordxml></dataitem></recordinfo>"#,
+        );
+        assert_eq!(r.entries.len(), 2);
+        assert_eq!(r.attachments.len(), 1);
+    }
 }

@@ -557,27 +557,6 @@ pub fn strip_telegram_custom_emoji(html: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn renders_wechat_custom_emojis_and_respects_protected_tags() {
-        let input = "<b>我</b>\n[得意][撇嘴][微笑][發][爆竹][紅包] <code>[大哭]</code>";
-        let rendered = render_wechat_custom_emoji_html(input, true);
-        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143233740857418555">😎</tg-emoji>"#));
-        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143007155562750163">😬</tg-emoji>"#));
-        assert!(rendered.contains(r#"<tg-emoji emoji-id="6145346439565288409">🙂</tg-emoji>"#));
-        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143300660742858538">🀄</tg-emoji>"#));
-        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143057685852988668">🧨</tg-emoji>"#));
-        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143041511006154775">💸</tg-emoji>"#));
-        assert!(rendered.contains("<code>[大哭]</code>"));
-
-        let stripped = strip_telegram_custom_emoji(&rendered);
-        assert_eq!(stripped, "<b>我</b>\n😎😬🙂🀄🧨💸 <code>[大哭]</code>");
-    }
-}
-
 /// Telegram offsets count UTF-16 units. Only a known custom document id can
 /// turn an emoji back into a WeChat alias; ordinary glyphs stay untouched.
 pub fn restore_wechat_aliases(text: &str, mut spans: Vec<(usize, usize, String)>) -> String {
@@ -651,41 +630,62 @@ fn single_emoji(s: &str) -> bool {
     })
 }
 
-#[test]
-fn reverse_mapping_uses_ids_and_utf16_not_plain_emoji() {
-    let smile = "6145346439565288409".to_owned();
-    let legacy_smile = "5461028200781979412".to_owned();
-    assert_eq!(
-        restore_wechat_aliases("🙂🙂", vec![(2, 2, legacy_smile)]),
-        "🙂[微笑]"
-    );
-    assert_eq!(
-        restore_wechat_aliases("🙂🙂", vec![(2, 2, smile.clone())]),
-        "🙂[微笑]"
-    );
-    assert_eq!(
-        restore_wechat_aliases("🙂abc", vec![(1, 2, smile.clone()), (2, 3, smile.clone())]),
-        "🙂abc"
-    );
-    assert_eq!(
-        restore_wechat_aliases("\\/🙂🙂", vec![(2, 2, smile.clone()), (2, 2, smile)]),
-        "/[微笑]🙂"
-    );
-    assert_eq!(restore_wechat_aliases("🙂", vec![]), "🙂");
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn fallback_links_preserve_existing_tg_emoji_as_webp_links() {
-    let custom = render_wechat_emoji_html_with_fallback("hi [微笑]", true, true, None);
-    assert!(custom.contains("<tg-emoji"));
-    let downgraded = render_wechat_emoji_html_with_fallback(&custom, false, true, None);
-    assert!(
-        downgraded.contains("<a href=\"") && !downgraded.contains("<tg-emoji"),
-        "expected .webp link fallback for existing <tg-emoji>, got: {downgraded}"
-    );
-    let text_only = render_wechat_emoji_html_with_fallback(&custom, false, false, None);
-    assert!(
-        text_only.contains("[微笑]") && !text_only.contains("<tg-emoji") && !text_only.contains("<a href=\""),
-        "expected canonical [微笑] text fallback, got: {text_only}"
-    );
+    #[test]
+    fn renders_wechat_custom_emojis_and_respects_protected_tags() {
+        let input = "<b>我</b>\n[得意][撇嘴][微笑][發][爆竹][紅包] <code>[大哭]</code>";
+        let rendered = render_wechat_custom_emoji_html(input, true);
+        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143233740857418555">😎</tg-emoji>"#));
+        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143007155562750163">😬</tg-emoji>"#));
+        assert!(rendered.contains(r#"<tg-emoji emoji-id="6145346439565288409">🙂</tg-emoji>"#));
+        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143300660742858538">🀄</tg-emoji>"#));
+        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143057685852988668">🧨</tg-emoji>"#));
+        assert!(rendered.contains(r#"<tg-emoji emoji-id="6143041511006154775">💸</tg-emoji>"#));
+        assert!(rendered.contains("<code>[大哭]</code>"));
+
+        let stripped = strip_telegram_custom_emoji(&rendered);
+        assert_eq!(stripped, "<b>我</b>\n😎😬🙂🀄🧨💸 <code>[大哭]</code>");
+    }
+
+    #[test]
+    fn reverse_mapping_uses_ids_and_utf16_not_plain_emoji() {
+        let smile = "6145346439565288409".to_owned();
+        let legacy_smile = "5461028200781979412".to_owned();
+        assert_eq!(
+            restore_wechat_aliases("🙂🙂", vec![(2, 2, legacy_smile)]),
+            "🙂[微笑]"
+        );
+        assert_eq!(
+            restore_wechat_aliases("🙂🙂", vec![(2, 2, smile.clone())]),
+            "🙂[微笑]"
+        );
+        assert_eq!(
+            restore_wechat_aliases("🙂abc", vec![(1, 2, smile.clone()), (2, 3, smile.clone())]),
+            "🙂abc"
+        );
+        assert_eq!(
+            restore_wechat_aliases("\\/🙂🙂", vec![(2, 2, smile.clone()), (2, 2, smile)]),
+            "/[微笑]🙂"
+        );
+        assert_eq!(restore_wechat_aliases("🙂", vec![]), "🙂");
+    }
+
+    #[test]
+    fn fallback_links_preserve_existing_tg_emoji_as_webp_links() {
+        let custom = render_wechat_emoji_html_with_fallback("hi [微笑]", true, true, None);
+        assert!(custom.contains("<tg-emoji"));
+        let downgraded = render_wechat_emoji_html_with_fallback(&custom, false, true, None);
+        assert!(
+            downgraded.contains("<a href=\"") && !downgraded.contains("<tg-emoji"),
+            "expected .webp link fallback for existing <tg-emoji>, got: {downgraded}"
+        );
+        let text_only = render_wechat_emoji_html_with_fallback(&custom, false, false, None);
+        assert!(
+            text_only.contains("[微笑]") && !text_only.contains("<tg-emoji") && !text_only.contains("<a href=\""),
+            "expected canonical [微笑] text fallback, got: {text_only}"
+        );
+    }
 }

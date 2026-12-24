@@ -299,21 +299,6 @@ impl TgMessage {
     }
 }
 
-#[cfg(test)]
-mod reply_scope {
-    use super::*;
-    #[test]
-    fn ignores_topic_roots_and_service_replies() {
-        let mut data = serde_json::json!({"message_id":8,"date":10,"chat":{"id":-42,"type":"supergroup"},
-            "message_thread_id":7,"reply_to_message":{"message_id":7,"date":10,"chat":{"id":-42,"type":"supergroup"}}});
-        assert!(serde_json::from_value::<TgMessage>(data.clone()).unwrap().real_reply().is_none());
-        data["reply_to_message"]["message_id"]=serde_json::json!(4);
-        assert!(serde_json::from_value::<TgMessage>(data.clone()).unwrap().real_reply().is_some());
-        data["reply_to_message"]["forum_topic_edited"]=serde_json::json!({});
-        assert!(serde_json::from_value::<TgMessage>(data).unwrap().real_reply().is_none());
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TgCallbackQuery {
     pub id: String,
@@ -565,4 +550,20 @@ pub fn is_safe_inline_url(raw: &str) -> bool {
         && parsed.host_str().is_some_and(|h| !h.is_empty())
         && parsed.username().is_empty()
         && parsed.password().is_none()
+}
+
+#[cfg(test)]
+mod reply_scope {
+    use super::*;
+
+    #[test]
+    fn ignores_topic_roots_and_service_replies() {
+        let mut data = serde_json::json!({"message_id":8,"date":10,"chat":{"id":-42,"type":"supergroup"},
+            "message_thread_id":7,"reply_to_message":{"message_id":7,"date":10,"chat":{"id":-42,"type":"supergroup"}}});
+        assert!(serde_json::from_value::<TgMessage>(data.clone()).unwrap().real_reply().is_none());
+        data["reply_to_message"]["message_id"] = serde_json::json!(4);
+        assert!(serde_json::from_value::<TgMessage>(data.clone()).unwrap().real_reply().is_some());
+        data["reply_to_message"]["forum_topic_edited"] = serde_json::json!({});
+        assert!(serde_json::from_value::<TgMessage>(data).unwrap().real_reply().is_none());
+    }
 }

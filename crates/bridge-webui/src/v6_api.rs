@@ -301,32 +301,6 @@ pub(crate) fn template_label(key: &str, zh_label: &'static str, is_en: bool) -> 
 mod mcp_config;
 use mcp_config::{handle_mcp_settings_get, handle_mcp_settings_patch, handle_mcp_token};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_xml_attr_tolerates_spaces_around_equals() {
-        let xml = r#"<msg><emoji md5="abc123" len = "5635" cdnurl = "http://wxapp.tc.qq.com/stodownload?a=1&amp;b=2" /></msg>"#;
-        assert_eq!(extract_xml_attr(xml, "md5"), "abc123");
-        assert_eq!(extract_xml_attr(xml, "len"), "5635");
-        assert_eq!(
-            extract_xml_attr(xml, "cdnurl"),
-            "http://wxapp.tc.qq.com/stodownload?a=1&b=2"
-        );
-    }
-
-    #[test]
-    fn build_transcript_json_parses_chat_record_entries_and_attachments() {
-        let xml = r#"<msg><appmsg><title>测试聊天记录</title><type>19</type><recorditem><![CDATA[<recordinfo><title>测试聊天记录</title><datalist count="2"><dataitem datatype="2" dataid="img01"><datadesc>[图片]</datadesc><cdndataurl>url1</cdndataurl><cdndatakey>key1</cdndatakey><datasize>1234</datasize><sourcename>张三</sourcename><sourcetime>2026-12-10 17:18:09</sourcetime></dataitem><dataitem datatype="1" dataid="txt02"><datadesc>你好世界</datadesc><sourcename>李四</sourcename><sourcetime>2026-12-10 17:19:00</sourcetime></dataitem></datalist></recordinfo>]]></recorditem></appmsg></msg>"#;
-        let tr = build_transcript_json(xml).expect("transcript parsed");
-        assert_eq!(tr["title"], "测试聊天记录");
-        assert_eq!(tr["entries"].as_array().unwrap().len(), 2);
-        assert_eq!(tr["attachments"].as_array().unwrap().len(), 1);
-        assert_eq!(tr["attachments"][0]["type"], "image");
-    }
-}
-
 // Only expose safe, normalized v6 menu buttons. Never copy raw native
 // event payloads, keys or mini program metadata into the browser.
 fn safe_menu(raw: &str) -> Option<Value> {
@@ -613,5 +587,26 @@ mod switching_tests {
         let empty = HeaderMap::new();
         assert!(request_is_en(&empty, "en-US"));
         assert!(!request_is_en(&empty, "zh-CN"));
+    }
+
+    #[test]
+    fn extract_xml_attr_tolerates_spaces_around_equals() {
+        let xml = r#"<msg><emoji md5="abc123" len = "5635" cdnurl = "http://wxapp.tc.qq.com/stodownload?a=1&amp;b=2" /></msg>"#;
+        assert_eq!(extract_xml_attr(xml, "md5"), "abc123");
+        assert_eq!(extract_xml_attr(xml, "len"), "5635");
+        assert_eq!(
+            extract_xml_attr(xml, "cdnurl"),
+            "http://wxapp.tc.qq.com/stodownload?a=1&b=2"
+        );
+    }
+
+    #[test]
+    fn build_transcript_json_parses_chat_record_entries_and_attachments() {
+        let xml = r#"<msg><appmsg><title>测试聊天记录</title><type>19</type><recorditem><![CDATA[<recordinfo><title>测试聊天记录</title><datalist count="2"><dataitem datatype="2" dataid="img01"><datadesc>[图片]</datadesc><cdndataurl>url1</cdndataurl><cdndatakey>key1</cdndatakey><datasize>1234</datasize><sourcename>张三</sourcename><sourcetime>2026-12-10 17:18:09</sourcetime></dataitem><dataitem datatype="1" dataid="txt02"><datadesc>你好世界</datadesc><sourcename>李四</sourcename><sourcetime>2026-12-10 17:19:00</sourcetime></dataitem></datalist></recordinfo>]]></recorditem></appmsg></msg>"#;
+        let tr = build_transcript_json(xml).expect("transcript parsed");
+        assert_eq!(tr["title"], "测试聊天记录");
+        assert_eq!(tr["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(tr["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(tr["attachments"][0]["type"], "image");
     }
 }

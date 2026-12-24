@@ -2554,18 +2554,15 @@ mod tests {
         assert_eq!(oa_after.kind, ContactKind::Official);
         Ok(())
     }
-}
 
-#[cfg(test)]
-#[tokio::test]
-async fn sqlite_delivery_regression() -> Result<()> {
-    let store = SqliteStore::connect("sqlite::memory:").await?;
-    durable::tests::regression_cases(&store).await
-}
+    #[tokio::test]
+    async fn sqlite_delivery_regression() -> Result<()> {
+        let store = SqliteStore::connect("sqlite::memory:").await?;
+        durable::tests::regression_cases(&store).await
+    }
 
-#[cfg(test)]
-#[tokio::test]
-async fn split_import_is_read_only_and_once() -> Result<()> {
+    #[tokio::test]
+    async fn split_import_is_read_only_and_once() -> Result<()> {
     use sqlx::Connection;
     let store = SqliteStore::connect("sqlite::memory:").await?;
     // Retain the in-memory database while the importer owns a detached connection.
@@ -2675,4 +2672,5 @@ async fn non_channel_tg_message_lookup_resolves_unique_basic_group_only() -> Res
             .is_none()
     );
     Ok(())
+    }
 }
