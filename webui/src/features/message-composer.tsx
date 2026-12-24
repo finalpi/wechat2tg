@@ -1437,7 +1437,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       ) : (
         /* Floating Single-Row Pill Capsule (default clean composer) */
         <div className="flex items-end">
-          <div className="wx-composer-capsule flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-card py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
+          <div className="wx-composer-capsule flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-card py-[5px] pl-[5px] pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
             <Button
               variant="ghost"
               size="icon"
@@ -1451,7 +1451,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               <Smile className="size-[18px]" />
             </Button>
 
-            <div className="min-w-0 flex-1">
+            <div className="flex min-h-[32px] min-w-0 flex-1 items-center">
               {editorNode}
             </div>
 
