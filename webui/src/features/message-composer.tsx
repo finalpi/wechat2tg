@@ -129,8 +129,8 @@ export interface ComposerDraft {
   error?: string
 }
 
-export function MessageComposer({token, contact, online, quote, draft, droppedBatch, focusAiRequest, onClearQuote, onSending, onSent, onSendFailed, onAuthError, onOpenSettings, onContactRenamed, offlineReason, composerStyle = 'floating'}: {
-  token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; droppedBatch?: {id: number; files: File[]} | null; focusAiRequest?: {id: number; message: ChatMessage} | null; offlineReason?:string
+export function MessageComposer({token, contact, online, quote, draft, droppedBatch, focusAiRequest, mentionRequest, onClearQuote, onSending, onSent, onSendFailed, onAuthError, onOpenSettings, onContactRenamed, offlineReason, composerStyle = 'floating'}: {
+  token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; droppedBatch?: {id: number; files: File[]} | null; focusAiRequest?: {id: number; message: ChatMessage} | null; mentionRequest?: {id: number; member: Pick<Member, 'wxId' | 'name' | 'displayName'>} | null; offlineReason?:string
   onClearQuote: () => void; onSending?: (row: ChatMessage) => void; onSent: (row: ChatMessage, replacedTempId?: number) => void; onSendFailed?: (tempId: number) => void; onAuthError: (error: unknown) => void
   onOpenSettings?: () => void; onContactRenamed?: (wxId: string, newName: string) => void; composerStyle?: 'floating' | 'bar' | 'panel' | 'card'
 }) {
@@ -403,6 +403,28 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       if (slashAbortRef.current === controller) slashAbortRef.current = null
     }
   }, [token, contact.wxId, onAuthError])
+
+  const lastMentionReqId = useRef(0)
+  useEffect(() => {
+    if (!mentionRequest || mentionRequest.id === lastMentionReqId.current) return
+    lastMentionReqId.current = mentionRequest.id
+    if (busy || pending || Boolean(draft.inFlight) || !online) return
+    const member = mentionRequest.member
+    const ids = new Set([...selected.map(item => item.wxId), ...inlineMentions.map(item => item.wxId)].filter(id => id !== 'notify@all'))
+    if (member.wxId !== 'notify@all' && !ids.has(member.wxId) && ids.size >= 20) return
+    const caret = Math.min(body.length, Math.max(0, selection.current.end ?? body.length))
+    const result = insertMention(body, {start: caret, end: caret, query: ''}, member, inlineMentions)
+    if (result.body.length > 4000) return
+    setBody(result.body)
+    setInlineMentions(result.mentions)
+    setShowMembers(false)
+    setMentionTarget(null)
+    selection.current = {start: result.caret, end: result.caret}
+    requestAnimationFrame(() => {
+      textarea.current?.focus()
+      textarea.current?.setSelectionRange(result.caret, result.caret)
+    })
+  }, [mentionRequest, busy, pending, draft.inFlight, online, body, selected, inlineMentions])
 
   const lastFocusAiId = useRef(0)
   useEffect(() => {

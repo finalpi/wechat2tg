@@ -18,21 +18,43 @@ export function useWorkspaceRoute() {
 export function useWorkspaceViewport() {
   useEffect(() => {
     const viewport = window.visualViewport
+    const root = document.documentElement
+    let baselineHeight = Math.max(window.innerHeight, viewport?.height || 0)
+
     const update = () => {
       if (viewport && viewport.scale !== 1) return
-      document.documentElement.style.setProperty('--workspace-height', `${viewport?.height || window.innerHeight}px`)
-      document.documentElement.style.setProperty('--workspace-top', `${viewport?.offsetTop || 0}px`)
+      const layoutHeight = window.innerHeight
+      const visibleHeight = Math.round(viewport?.height || layoutHeight)
+      const offsetTop = Math.max(0, Math.round(viewport?.offsetTop || 0))
+      if (visibleHeight > baselineHeight || Math.abs(layoutHeight - baselineHeight) > 220) {
+        baselineHeight = Math.max(layoutHeight, visibleHeight)
+      }
+      const keyboardOpen = baselineHeight - visibleHeight > 110
+      root.style.setProperty('--workspace-height', `${visibleHeight}px`)
+      root.style.setProperty('--workspace-top', `${offsetTop}px`)
+      if (keyboardOpen) {
+        root.setAttribute('data-keyboard-open', 'true')
+      } else {
+        root.removeAttribute('data-keyboard-open')
+        // iOS Safari can leave a stale document scroll offset after the keyboard dismisses.
+        if (window.scrollY !== 0 && offsetTop === 0) {
+          window.scrollTo(0, 0)
+        }
+      }
     }
     update()
     viewport?.addEventListener('resize', update)
     viewport?.addEventListener('scroll', update)
     window.addEventListener('resize', update)
+    window.addEventListener('orientationchange', update)
     return () => {
       viewport?.removeEventListener('resize', update)
       viewport?.removeEventListener('scroll', update)
       window.removeEventListener('resize', update)
-      document.documentElement.style.removeProperty('--workspace-height')
-      document.documentElement.style.removeProperty('--workspace-top')
+      window.removeEventListener('orientationchange', update)
+      root.style.removeProperty('--workspace-height')
+      root.style.removeProperty('--workspace-top')
+      root.removeAttribute('data-keyboard-open')
     }
   }, [])
 }

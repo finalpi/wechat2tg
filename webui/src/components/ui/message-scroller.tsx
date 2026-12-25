@@ -87,6 +87,7 @@ function MessageScrollerProvider({
   const initialAppliedRef = React.useRef(defaultScrollPosition !== "end")
   const pendingScrollRef = React.useRef(defaultScrollPosition === "end")
   const lastScrollTopRef = React.useRef(0)
+  const lastViewportHeightRef = React.useRef(0)
   const lastTouchYRef = React.useRef<number | null>(null)
   const reachStartTriggeredRef = React.useRef(false)
   const onReachStartRef = React.useRef<(() => void) | undefined>(undefined)
@@ -111,10 +112,62 @@ function MessageScrollerProvider({
     pendingListenersRef.current.forEach(fn => fn())
   }, [])
 
+  /**
+   * Keeps the bottom edge of the chat anchored when the viewport height shrinks/expands
+   * (e.g. mobile soft keyboard opening/closing, or composer growing/shrinking):
+   * - Keyboard opens (height shrinks by delta > 0): shifts scrollTop UP by delta so messages move up above the composer.
+   * - Keyboard closes (height grows by delta < 0): shifts scrollTop BACK DOWN by |delta| symmetrically.
+   */
+  const syncViewportHeight = React.useCallback(() => {
+    const vp = viewportRef.current
+    if (!vp) return false
+    const nextHeight = vp.clientHeight
+    const prevHeight = lastViewportHeightRef.current
+    if (nextHeight <= 0) return false
+    if (prevHeight <= 0) {
+      lastViewportHeightRef.current = nextHeight
+      return false
+    }
+    const delta = prevHeight - nextHeight
+    if (Math.abs(delta) <= 1) return false
+    lastViewportHeightRef.current = nextHeight
+    if (!initialAppliedRef.current) return false
+
+    const maxTop = Math.max(0, vp.scrollHeight - nextHeight)
+    programmaticScrollUntilRef.current = performance.now() + 180
+
+    if (followBottomRef.current && autoScrollRef.current) {
+      if (Math.abs(vp.scrollTop - maxTop) > 0.5) {
+        vp.scrollTop = maxTop
+      }
+      lastScrollTopRef.current = vp.scrollTop
+      emitEdgeState({ start: maxTop > BOTTOM_EDGE_THRESHOLD, end: false })
+      return true
+    }
+
+    // Preserve the bottom-most visible message relative to the composer edge:
+    // +delta pushes content up when keyboard opens; -delta brings it back down when keyboard closes.
+    const baseTop = lastScrollTopRef.current
+    const target = Math.max(0, Math.min(maxTop, baseTop + delta))
+    if (Math.abs(vp.scrollTop - target) > 0.5) {
+      vp.scrollTop = target
+    }
+    lastScrollTopRef.current = vp.scrollTop
+    const distBottom = vp.scrollHeight - vp.scrollTop - nextHeight
+    emitEdgeState({
+      start: vp.scrollTop > BOTTOM_EDGE_THRESHOLD,
+      end: distBottom > 80 && !followBottomRef.current,
+    })
+    return true
+  }, [emitEdgeState])
+
   const computeAndCommitEdge = React.useCallback(
     (allowReengageBottom: boolean) => {
       const vp = viewportRef.current
       if (!vp) return
+      // Handle viewport resize (e.g. mobile keyboard open/close) BEFORE inspecting scroll delta
+      // so a browser-clamped scrollTop on keyboard close never falsely disengages followBottom.
+      if (syncViewportHeight()) return
       const top = vp.scrollTop
       const distBottom = vp.scrollHeight - top - vp.clientHeight
       const scrolledUp = top < lastScrollTopRef.current - 1
@@ -144,7 +197,7 @@ function MessageScrollerProvider({
         reachStartTriggeredRef.current = false
       }
     },
-    [emitEdgeState]
+    [emitEdgeState, syncViewportHeight]
   )
 
   const scrollToEnd = React.useCallback(
@@ -301,6 +354,9 @@ function MessageScrollerProvider({
   const applyInitialScrollIfNeeded = React.useCallback(() => {
     const vp = viewportRef.current
     if (!vp) return
+    if (vp.clientHeight > 0 && lastViewportHeightRef.current <= 0) {
+      lastViewportHeightRef.current = vp.clientHeight
+    }
     if (!initialAppliedRef.current) {
       initialAppliedRef.current = true
       if (defaultScrollPosition === "end") {
@@ -334,21 +390,31 @@ function MessageScrollerProvider({
     onReachStartRef.current = cb
   }, [])
 
-  // ResizeObserver on content ONLY follows bottom when explicitly pinned to bottom.
-  // When user is scrolled up reading history, it NEVER writes scrollTop!
+  // Observe BOTH viewport (keyboard open/close, composer resize) and content (new messages/media).
+  // Viewport height changes adjust scrollTop synchronously in the same frame so messages glide up
+  // when the mobile keyboard opens and glide back down symmetrically when it closes.
   React.useEffect(() => {
     const content = contentRef.current
     const vp = viewportRef.current
     if (!content || !vp || typeof ResizeObserver === "undefined") return
 
+    if (vp.clientHeight > 0) {
+      lastViewportHeightRef.current = vp.clientHeight
+    }
+
     let frame = 0
-    const observer = new ResizeObserver(() => {
+    const observer = new ResizeObserver(entries => {
+      const viewportResized = entries.some(entry => entry.target === vp)
+      if (viewportResized && syncViewportHeight()) {
+        return
+      }
       window.cancelAnimationFrame(frame)
       frame = window.requestAnimationFrame(() => {
         if (!initialAppliedRef.current) {
           applyInitialScrollIfNeeded()
           return
         }
+        if (syncViewportHeight()) return
         if (followBottomRef.current && autoScrollRef.current) {
           const target = Math.max(0, vp.scrollHeight - vp.clientHeight)
           if (Math.abs(vp.scrollTop - target) > 1) {
@@ -362,12 +428,13 @@ function MessageScrollerProvider({
         }
       })
     })
+    observer.observe(vp)
     observer.observe(content)
     return () => {
       window.cancelAnimationFrame(frame)
       observer.disconnect()
     }
-  }, [applyInitialScrollIfNeeded, computeAndCommitEdge, emitEdgeState])
+  }, [applyInitialScrollIfNeeded, computeAndCommitEdge, emitEdgeState, syncViewportHeight])
 
   React.useLayoutEffect(() => {
     applyInitialScrollIfNeeded()

@@ -27,6 +27,7 @@ import {AccountConnectDialog} from './account-connect-dialog'
 import {NotificationSettingsDialog} from './notification-settings'
 import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
 import {ChatInfoDrawer} from './chat-info-drawer'
+import {UserProfilePopover, type AvatarProfileTarget} from './user-profile-popover'
 import {
   ContactContextMenu,
   ContactDangerConfirmDialog,
@@ -299,8 +300,78 @@ function ScrollOnSend({seq}: {seq: number}) {
   return null
 }
 
-function Conversation({token, contact, online, telegramEnabled, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, drawerOpen, onToggleDrawer, onOpenSettings, controls, networkOnline, visible, headerStyle = 'floating', messageLayout = 'split', timestampStyle = 'inline', composerStyle = 'floating'}: {
-  token: string; contact: Contact; online: boolean; telegramEnabled: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;onOpenSettings?:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean;headerStyle?:'floating'|'bar'|'minimal';messageLayout?:'split'|'stream';timestampStyle?:'inline'|'outside'|'hover';composerStyle?:'floating'|'bar'|'panel'|'card'
+/** Wraps a chat message avatar so either single click/tap OR long-press opens the user's profile card. */
+function AvatarPressTrigger({
+  label,
+  disabled,
+  onTrigger,
+  children,
+}: {
+  label: string
+  disabled?: boolean
+  onTrigger: (rect: DOMRect) => void
+  children: ReactNode
+}) {
+  const timerRef = useRef<number | null>(null)
+  const longPressedRef = useRef(false)
+  const startRef = useRef<{x: number; y: number} | null>(null)
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    startRef.current = null
+  }
+
+  useEffect(() => clearTimer, [])
+
+  if (disabled) return <>{children}</>
+
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onPointerDown={event => {
+        if (event.button !== 0 && event.pointerType === 'mouse') return
+        clearTimer()
+        longPressedRef.current = false
+        startRef.current = {x: event.clientX, y: event.clientY}
+        const host = event.currentTarget
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null
+          longPressedRef.current = true
+          onTrigger(host.getBoundingClientRect())
+        }, 420)
+      }}
+      onPointerMove={event => {
+        if (!startRef.current) return
+        if (Math.hypot(event.clientX - startRef.current.x, event.clientY - startRef.current.y) > 8) {
+          clearTimer()
+        }
+      }}
+      onPointerUp={clearTimer}
+      onPointerCancel={clearTimer}
+      onPointerLeave={clearTimer}
+      onClick={event => {
+        if (longPressedRef.current) {
+          longPressedRef.current = false
+          event.preventDefault()
+          event.stopPropagation()
+          return
+        }
+        onTrigger(event.currentTarget.getBoundingClientRect())
+      }}
+      className="block cursor-pointer rounded-full transition-transform duration-150 ease-out hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {children}
+    </button>
+  )
+}
+
+function Conversation({token, contact, online, telegramEnabled, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, findContactByWxId, onSelectContact, focused, onFocus, drawerOpen, onToggleDrawer, onOpenSettings, controls, networkOnline, visible, headerStyle = 'floating', messageLayout = 'split', timestampStyle = 'inline', composerStyle = 'floating'}: {
+  token: string; contact: Contact; online: boolean; telegramEnabled: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; findContactByWxId?: (wxId: string) => Contact | undefined; onSelectContact?: (contact: Contact) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;onOpenSettings?:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean;headerStyle?:'floating'|'bar'|'minimal';messageLayout?:'split'|'stream';timestampStyle?:'inline'|'outside'|'hover';composerStyle?:'floating'|'bar'|'panel'|'card'
 }) {
   const {t} = useI18n()
   const [query, setQuery] = useState('')
@@ -314,6 +385,31 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
   const [error, setError] = useState('')
   const [quote, setQuote] = useState<ChatMessage | null>(draft.quote || null)
   useEffect(() => {draft.quote = quote}, [draft, quote])
+  const [profileTarget, setProfileTarget] = useState<AvatarProfileTarget | null>(null)
+  const [mentionRequest, setMentionRequest] = useState<{id: number; member: {wxId: string; name: string; displayName: string}} | null>(null)
+  const mentionSeqRef = useRef(0)
+  const openAvatarProfile = useCallback((info: Omit<AvatarProfileTarget, 'rect'>, rect: DOMRect) => {
+    if (!info.wxId) return
+    setProfileTarget(prev =>
+      prev && prev.wxId === info.wxId && Math.abs(prev.rect.top - rect.top) < 8
+        ? null
+        : {
+            ...info,
+            rect: {
+              left: rect.left,
+              top: rect.top,
+              right: rect.right,
+              bottom: rect.bottom,
+              width: rect.width,
+              height: rect.height,
+            },
+          },
+    )
+  }, [])
+  const handleMentionFromProfile = useCallback((wxId: string, name: string) => {
+    mentionSeqRef.current += 1
+    setMentionRequest({id: mentionSeqRef.current, member: {wxId, name, displayName: name}})
+  }, [])
   const [located, setLocated] = useState(false)
   const [location, setLocation] = useState<MessageLocation | null>(null)
   const [reload, setReload] = useState(0)
@@ -819,20 +915,37 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
               // Campfire unified left-aligned stream: keep avatar rail for all non-publication groups
               // so every sender shares the exact same left text baseline.
               const showAvatarRail = !publication
+              const groupAvatarWxId = first.senderId || (!groupOutgoing ? contact.wxId : '')
+              const groupAvatarName = groupOutgoing ? t('我', 'Me') : (first.senderDisplayName || first.senderName || contact.name)
+              const groupAvatarAvailable = groupOutgoing
+                ? Boolean(first.senderId && first.senderHasAvatar)
+                : (first.senderHasAvatar || contact.hasAvatar || (contact.kind === 'group' && Boolean(first.senderId)))
+              const groupAvatarRoomId = !groupOutgoing && contact.kind === 'group' ? contact.wxId : undefined
               return <MessageScrollerItem key={group.id} messageId={group.id} className="message-run">
                 {dayDivider}
                 <MessageGroup className="chat-message-group flex-row gap-2.5" data-sender={first.senderId || ''} data-outgoing={groupOutgoing}>
                   {showAvatarRail && <div className="chat-avatar-rail"><div className="chat-sticky-avatar" data-slot="message-avatar">
-                    <ContactAvatar
-                      token={token}
-                      wxId={first.senderId || (!groupOutgoing ? contact.wxId : '')}
-                      name={groupOutgoing ? t('我', 'Me') : (first.senderDisplayName || first.senderName || contact.name)}
-                      available={groupOutgoing
-                        ? Boolean(first.senderId && first.senderHasAvatar)
-                        : (first.senderHasAvatar || contact.hasAvatar || (contact.kind === 'group' && Boolean(first.senderId)))}
-                      roomId={!groupOutgoing && contact.kind === 'group' ? contact.wxId : undefined}
-                      className={groupOutgoing && !first.senderHasAvatar ? 'bg-primary/15 font-semibold text-primary ring-primary/25' : undefined}
-                    />
+                    <AvatarPressTrigger
+                      label={t('查看 {name} 的资料', 'View {name}\'s profile', {name: groupAvatarName})}
+                      disabled={!groupAvatarWxId}
+                      onTrigger={rect => openAvatarProfile({
+                        wxId: groupAvatarWxId,
+                        displayName: groupAvatarName,
+                        senderName: first.senderName,
+                        available: groupAvatarAvailable,
+                        roomId: groupAvatarRoomId,
+                        outgoing: groupOutgoing,
+                      }, rect)}
+                    >
+                      <ContactAvatar
+                        token={token}
+                        wxId={groupAvatarWxId}
+                        name={groupAvatarName}
+                        available={groupAvatarAvailable}
+                        roomId={groupAvatarRoomId}
+                        className={groupOutgoing && !first.senderHasAvatar ? 'bg-primary/15 font-semibold text-primary ring-primary/25' : undefined}
+                      />
+                    </AvatarPressTrigger>
                   </div></div>}
                   <div className="chat-group-messages">
                   {group.messages.map((row,index)=>{
@@ -990,7 +1103,28 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                   contextMenuContributor={messageContextMenu}
                   timestamp={<time dateTime={new Date(row.timestamp * 1000).toISOString()}>{time(row.timestamp)}</time>}
                   author={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || row.senderId || contact.name}
-                  avatar={<ContactAvatar token={token} wxId={row.senderId || (!outgoing?contact.wxId:'')} name={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || contact.name} available={row.senderHasAvatar || (!outgoing && contact.hasAvatar) || (contact.kind==='group' && Boolean(row.senderId))} roomId={contact.kind==='group'?contact.wxId:undefined} />}
+                  avatar={(() => {
+                    const avWxId = row.senderId || (!outgoing ? contact.wxId : '')
+                    const avName = outgoing ? t('我', 'Me') : (row.senderDisplayName || row.senderName || contact.name)
+                    const avAvailable = row.senderHasAvatar || (!outgoing && contact.hasAvatar) || (contact.kind === 'group' && Boolean(row.senderId))
+                    const avRoomId = contact.kind === 'group' ? contact.wxId : undefined
+                    return (
+                      <AvatarPressTrigger
+                        label={t('查看 {name} 的资料', 'View {name}\'s profile', {name: avName})}
+                        disabled={!avWxId}
+                        onTrigger={rect => openAvatarProfile({
+                          wxId: avWxId,
+                          displayName: avName,
+                          senderName: row.senderName,
+                          available: avAvailable,
+                          roomId: avRoomId,
+                          outgoing,
+                        }, rect)}
+                      >
+                        <ContactAvatar token={token} wxId={avWxId} name={avName} available={avAvailable} roomId={avRoomId} />
+                      </AvatarPressTrigger>
+                    )
+                  })()}
                   quote={!publication && row.details?.replyTo ? <MessageQuoteChip quote={row.details.replyTo} onLocate={locate} /> : undefined}
                   aside={asideControls}
                 >
@@ -1013,6 +1147,17 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       </MessageScrollerProvider>
     )}
     <OfficialAccountMenu token={token} contact={contact} events={events} onAuthError={onAuthError} />
+    <UserProfilePopover
+      token={token}
+      target={profileTarget}
+      matchedContact={profileTarget?.wxId ? findContactByWxId?.(profileTarget.wxId) : null}
+      isGroupChat={contact.kind === 'group'}
+      online={online && networkOnline}
+      onClose={() => setProfileTarget(null)}
+      onMention={contact.kind === 'group' ? handleMentionFromProfile : undefined}
+      onOpenChat={onSelectContact}
+      onAuthError={onAuthError}
+    />
     <StableMessageComposer
       token={token}
       contact={contact}
@@ -1021,6 +1166,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       draft={draft}
       droppedBatch={droppedBatch}
       focusAiRequest={focusAiRequest}
+      mentionRequest={mentionRequest}
       quote={quote}
       onClearQuote={clearQuote}
       onSending={sending}
@@ -2664,6 +2810,8 @@ export function MessagesPanel({
             onAuthError={onAuthError}
             onRenamed={handleContactRenamed}
             onRemoved={wxId => handleContactRemoved(wxId)}
+            findContactByWxId={wxId => contacts.find(c => c.wxId === wxId)}
+            onSelectContact={selectContact}
             focused={focused}
             onFocus={toggleFocus}
             drawerOpen={drawerOpen}

@@ -183,6 +183,9 @@
     padding-left: env(safe-area-inset-left, 0px);
     padding-right: env(safe-area-inset-right, 0px);
   }
+  :root[data-keyboard-open="true"] .workspace-shell {
+    padding-bottom: 0px;
+  }
   .workspace-shell.mini-app-shell {
     height: min(var(--mini-app-height, 100dvh), var(--workspace-height, 100dvh));
   }
