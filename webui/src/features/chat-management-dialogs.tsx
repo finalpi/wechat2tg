@@ -18,6 +18,7 @@ import {Textarea} from '@/components/ui/textarea'
 import {Badge} from '@/components/ui/badge'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Spinner} from '@/components/ui/spinner'
+import {InfiniteScrollSentinel} from '@/components/ui/infinite-scroll-sentinel'
 import {ContactAvatar} from './message-content'
 import {
   messagesApi,
@@ -149,11 +150,7 @@ export function FriendPickerList({
             )
           })
         )}
-        {hasMore && (
-          <Button variant="ghost" size="sm" className="mx-auto my-1 text-xs" disabled={moreBusy} onClick={loadMore}>
-            {moreBusy && <Spinner className="size-3" />} {t('加载更多好友', 'Load more friends')}
-          </Button>
-        )}
+        <InfiniteScrollSentinel hasMore={hasMore} loading={moreBusy} onLoadMore={() => void loadMore()} rootMargin="120px 0px" />
       </div>
     </div>
   )

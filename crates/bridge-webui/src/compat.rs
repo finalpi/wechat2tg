@@ -434,6 +434,34 @@ fn field_description(key: &str, is_en: bool) -> &'static str {
     }
 }
 
+pub(crate) fn is_live_environment_key(key: &str) -> bool {
+    matches!(
+        key,
+        "AI_API_KEY"
+            | "AI_API_URL"
+            | "AI_MODEL"
+            | "AI_SYSTEM_PROMPT"
+            | "AI_CONTEXT_LIMIT"
+            | "OPEN_API_KEY"
+            | "VOICE_TRANSCRIPT_PROVIDER"
+            | "TENCENT_SECRET_ID"
+            | "TENCENT_SECRET_KEY"
+            | "AUTO_DOWNLOAD_SMALL_FILE"
+            | "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB"
+            | "AUTO_CREATE_GROUPS"
+            | "TELEGRAM_DISPLAY_MODE"
+            | "TELEGRAM_EMOJI_FALLBACK"
+            | "WECHAT_CUSTOM_EMOJI_ENABLED"
+            | "OFFICIAL_ACCOUNT_FORUM_CHAT_ID"
+            | "WEBUI_MINI_APP_URL"
+            | "AUTO_DELETE_OLD_MESSAGES"
+            | "MESSAGE_RETENTION_DAYS"
+            | "SEND_TO_TG_MAX_RETRIES"
+            | "SEND_TO_TG_RETRY_DELAY"
+            | "DEVICE_TYPE"
+    )
+}
+
 pub(crate) fn add_fields(
     env: &BTreeMap<String, String>,
     fields: &mut Value,
@@ -447,12 +475,12 @@ pub(crate) fn add_fields(
         if overridden.is_some() {
             overrides.push(key.into());
         }
-        // Match `v6:src/webui/server.ts:182,204-206`: `values` shows the saved DB value
-        // while `envOverridden` flags keys currently overridden by process environment.
-        let raw = env
-            .get(key)
-            .map(String::as_str)
-            .unwrap_or_else(|| match key {
+        // Display the actual effective ENV value when overridden by process environment
+        // (except password secrets, which stay redacted via `secrets[key] = true`).
+        let raw = overridden
+            .as_deref()
+            .or_else(|| env.get(key).map(String::as_str))
+            .unwrap_or(match key {
                 "AUTO_CREATE_GROUPS"
                 | "WECHAT_CUSTOM_EMOJI_ENABLED"
                 | "AUTO_DOWNLOAD_SMALL_FILE" => "true",
@@ -615,21 +643,7 @@ pub(crate) fn patch_environment(
                 }
             }
         }
-        if !matches!(
-            key,
-            "AI_API_KEY"
-                | "AI_API_URL"
-                | "AI_MODEL"
-                | "AI_SYSTEM_PROMPT"
-                | "AI_CONTEXT_LIMIT"
-                | "OPEN_API_KEY"
-                | "VOICE_TRANSCRIPT_PROVIDER"
-                | "TENCENT_SECRET_ID"
-                | "TENCENT_SECRET_KEY"
-                | "AUTO_DOWNLOAD_SMALL_FILE"
-                | "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB"
-        ) && !group.is_empty()
-        {
+        if !is_live_environment_key(key) && !group.is_empty() {
             restart = true;
         }
         env.insert(key.into(), value);

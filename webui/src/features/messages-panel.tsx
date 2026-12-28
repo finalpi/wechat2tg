@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {BellOff, CheckSquare, Copy, Forward, Info, Layers, PanelLeftClose, PanelLeftOpen, Pin, Star, Undo2, Upload, X} from 'lucide-react'
+import {BellOff, CheckSquare, Copy, Forward, Info, Layers, PanelLeftClose, PanelLeftOpen, Pin, Plus, Star, Undo2, Upload, X} from 'lucide-react'
 import {
   CfAiSparkle as Sparkles,
   CfAlert as AlertCircle,
@@ -29,6 +29,8 @@ import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
 import {ChatInfoDrawer} from './chat-info-drawer'
 import {ForwardMessagesDialog} from './forward-messages-dialog'
 import {UserProfilePopover, type AvatarProfileTarget} from './user-profile-popover'
+import {SolitaireJoinPopover, isSolitaireMessage, type SolitaireJoinTarget} from './solitaire-join-popover'
+import {InfiniteScrollSentinel} from '@/components/ui/infinite-scroll-sentinel'
 import {
   ContactContextMenu,
   ContactDangerConfirmDialog,
@@ -423,6 +425,7 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
     [rows, selectedIds],
   )
   const [profileTarget, setProfileTarget] = useState<AvatarProfileTarget | null>(null)
+  const [solitaireTarget, setSolitaireTarget] = useState<SolitaireJoinTarget | null>(null)
   const [mentionRequest, setMentionRequest] = useState<{id: number; member: {wxId: string; name: string; displayName: string}} | null>(null)
   const mentionSeqRef = useRef(0)
   const openAvatarProfile = useCallback((info: Omit<AvatarProfileTarget, 'rect'>, rect: DOMRect) => {
@@ -920,7 +923,11 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
       <MessageScrollerProvider key={`${contact.wxId}:${query}:${reload}`} defaultScrollPosition="end" autoScroll={!located && visible}>
         <MessageScroller className="wx-chat-enter flex-1 bg-transparent">
           <MessageScrollerViewport ref={messageViewport} onReachStart={more} className="wx-scroll" aria-label={t('消息记录', 'Message history')}><MessageScrollerContent data-select-mode={selectMode ? 'true' : undefined} className={cn('wx-chat-timeline w-full gap-5 px-4 pb-4 md:px-6 md:pb-5', headerStyle === 'floating' ? 'pt-16' : 'pt-4')}>
-            {hasMore && <MessageScrollerItem messageId="load-older" className="[overflow-anchor:none]"><div className="flex justify-center"><Button variant="ghost" size="sm" className="h-7 rounded-full text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner className="size-3" />} {moreBusy ? t('正在加载更早消息…', 'Loading older messages…') : t('查看更早消息', 'Load older messages')}</Button></div></MessageScrollerItem>}
+            {hasMore && (
+              <MessageScrollerItem messageId="load-older" className="[overflow-anchor:none]">
+                <InfiniteScrollSentinel hasMore={hasMore} loading={moreBusy} onLoadMore={() => void more()} rootMargin="160px 0px" />
+              </MessageScrollerItem>
+            )}
             {messageGroups.map((group,groupIndex)=>{
               const first = group.messages[0]
               const dayDivider = group.day !== messageGroups[groupIndex - 1]?.day && (
@@ -991,6 +998,7 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
               const canQuote = !revoked && ['received', 'submitted'].includes(row.status) && Boolean(row.remoteId)
               const canSync = telegramEnabled && Boolean(row.telegramTracked) && ['failed', 'unknown', 'unverified', 'pending'].includes(row.telegramStatus) && ['received', 'submitted'].includes(row.status)
               const canSaveSticker = !revoked && (row.type === 'emoji' || row.type === 'sticker')
+              const canJoinSolitaire = online && networkOnline && isSolitaireMessage(row, contact.kind === 'group')
               const stickerSaved = savedStickerIds.has(row.id)
               const stickerSaving = savingStickerIds.has(row.id)
               const canRevoke = Boolean(row.canRevoke) && (!row.revokeDeadline || row.revokeDeadline * 1000 > now + clockOffset.current)
@@ -1031,6 +1039,24 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
                     <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{labelOf(revokeLabelPairs, row.revokeStatus!)}</Badge>
                   )}
                   <MessageActions open={activeActionsRowId === row.id} onClose={() => setActiveActionsRowId(null)}>
+                    {canJoinSolitaire && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-primary"
+                        aria-label={t('参与接龙', 'Join solitaire')}
+                        title={t('参与接龙（点击输入，留空发群昵称）', 'Join solitaire (empty = group nickname)')}
+                        onClick={event => {
+                          const rect = event.currentTarget.getBoundingClientRect()
+                          setSolitaireTarget({
+                            message: row,
+                            rect: {left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height},
+                          })
+                        }}
+                      >
+                        <Plus className="size-3.5" />
+                      </Button>
+                    )}
                     {canSaveSticker && (
                       <Button
                         variant="ghost"
@@ -1079,6 +1105,19 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
                     icon: <Copy className="size-4" />,
                     label: t('复制文字', 'Copy text'),
                     onSelect: () => void copyTextToClipboard(rawCopyText),
+                  })
+                }
+                if (canJoinSolitaire) {
+                  items.push({
+                    id: 'msg-join-solitaire',
+                    icon: <Plus className="size-4" />,
+                    label: t('参与接龙', 'Join solitaire'),
+                    onSelect: () => {
+                      setSolitaireTarget({
+                        message: row,
+                        rect: {left: ctx.x, top: ctx.y, right: ctx.x, bottom: ctx.y, width: 1, height: 1},
+                      })
+                    },
                   })
                 }
                 if (canQuote) {
@@ -1265,6 +1304,14 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
       onClose={() => setProfileTarget(null)}
       onMention={contact.kind === 'group' ? handleMentionFromProfile : undefined}
       onOpenChat={onSelectContact}
+      onAuthError={onAuthError}
+    />
+    <SolitaireJoinPopover
+      token={token}
+      roomWxId={contact.wxId}
+      target={solitaireTarget}
+      onClose={() => setSolitaireTarget(null)}
+      onJoined={() => refreshHistory.current()}
       onAuthError={onAuthError}
     />
     <ForwardMessagesDialog
@@ -2231,7 +2278,7 @@ export function MessagesPanel({
       })
     : visibleContacts
   const contactRows = <>{loading?<div className="flex justify-center p-6"><Spinner /></div>:!orderedVisibleContacts.length?<Placeholder title={view==='directory'?t('暂无匹配的缓存记录', 'No cached matches'):chatFilter==='official'?t('暂无公众号与服务号', 'No official accounts'):t('暂无可见会话', 'No visible chats')} detail={chatFilter==='unread'?t('目前没有未读消息。', 'No unread messages.'):status?.directoryAvailable?undefined:t('联系人目录尚未加载。', 'Contact directory not loaded yet.')} />:view==='directory'?<LetterContacts contacts={orderedVisibleContacts} renderContact={renderContact} />:orderedVisibleContacts.map(renderContact)}
-    {hasMore && <Button variant="ghost" size="sm" className="mt-1 rounded-full text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy || loading || refreshing} onClick={more}>{moreBusy && <Spinner />} {t('更多会话', 'Load more')}</Button>}
+    <InfiniteScrollSentinel hasMore={hasMore} loading={moreBusy || loading || refreshing} onLoadMore={() => void more()} />
   </>
   const liveBadge = <ConnectionBadge state={connection} />
   if (status && !status.available && !settingsOpen) return <div className="flex h-full flex-col gap-4 bg-background p-4"><div className="flex items-center gap-2">{controls}{liveBadge}</div>{error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}<Placeholder title={t('消息服务未连接', 'Messaging service unavailable')} detail={t('启动服务后即可收发消息，也可进入设置完成连接配置。', 'Start the service to send/receive messages, or open Settings to configure connections.')} /><div className="flex items-center gap-2"><Button variant="outline" className="rounded-xl" onClick={() => setReload(value => value + 1)}><RefreshCw /> {t('刷新', 'Refresh')}</Button>{onManage && <Button variant="secondary" className="rounded-xl" onClick={onManage}><Settings /> {t('打开设置', 'Open Settings')}</Button>}</div></div>

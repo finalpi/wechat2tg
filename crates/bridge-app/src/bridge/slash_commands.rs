@@ -2060,6 +2060,7 @@ impl Bridge {
                     }
                     .to_string(),
                 };
+                let auto_create = self.auto_create_group_enabled().await;
                 if en {
                     format!(
                         "<b>Status</b>\n\
@@ -2072,7 +2073,7 @@ impl Bridge {
                         escape_html(&bot_mtp_status),
                         escape_html(&user_mtp_status),
                         bindings,
-                        if self.cfg.auto_create_group { "On" } else { "Off" },
+                        if auto_create { "On" } else { "Off" },
                         if self.cfg.rich_messages_enabled {
                             "On"
                         } else {
@@ -2091,7 +2092,7 @@ impl Bridge {
                         escape_html(&bot_mtp_status),
                         escape_html(&user_mtp_status),
                         bindings,
-                        if self.cfg.auto_create_group {
+                        if auto_create {
                             "开启"
                         } else {
                             "关闭"

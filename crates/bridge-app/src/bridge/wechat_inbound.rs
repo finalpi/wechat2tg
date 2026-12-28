@@ -439,9 +439,10 @@ impl Bridge {
                     .record_inbox_message(self_wxid, &msg, &sender_display, false, None)
                     .await;
                 let existing = self.store.get_binding_by_wxid(&msg.conversation_id).await.ok().flatten();
+                let auto_create = self.auto_create_group_enabled().await;
                 let resolved_binding = if let Some(b) = existing {
                     Some(b)
-                } else if self.cfg.auto_create_group {
+                } else if auto_create {
                     self.resolve_or_create_binding(self_wxid, &msg, Some(false), &rt_cfg)
                         .await
                         .ok()
@@ -455,7 +456,7 @@ impl Bridge {
                         Some((b.tg_chat_id, b.tg_topic_id))
                     }
                     Some(_) => None,
-                    None if self.cfg.auto_create_group => {
+                    None if auto_create => {
                         let owner_chat = if self.owner_id() != 0 {
                             self.owner_id()
                         } else {

@@ -13,10 +13,10 @@ import {
 } from 'lucide-react'
 import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
-import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/components/ui/card'
+import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
 import {Collapsible, CollapsibleContent, CollapsibleTrigger} from '@/components/ui/collapsible'
 import {Label} from '@/components/ui/label'
-import {Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select'
+import {OptionPicker} from '@/components/ui/option-picker'
 import {Switch} from '@/components/ui/switch'
 import {Textarea} from '@/components/ui/textarea'
 import type {Field} from '@/lib/api'
@@ -317,16 +317,8 @@ export function MessageStyleEditor({
 
   return (
     <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
-      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2 pb-4">
-        <div>
-          <CardTitle className="text-base">{t('消息样式', 'Message Style')}</CardTitle>
-          <CardDescription className="mt-1">
-            {t(
-              '选择喜欢的 Telegram 消息外观，上方实时查看效果，保存后立即生效。',
-              'Pick how WeChat messages look in Telegram with live WYSIWYG preview—applies immediately after saving.',
-            )}
-          </CardDescription>
-        </div>
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-4">
+        <CardTitle className="text-base">{t('消息样式', 'Message Style')}</CardTitle>
         <Button variant="outline" size="sm" className="rounded-xl" disabled={busy || !canReset} onClick={onReset}>
           <RotateCcw data-icon="inline-start" className="size-3.5" />
           {t('还原默认', 'Reset defaults')}
@@ -574,21 +566,28 @@ export function MessageStyleEditor({
                         )}
                         {lockedSet.has(row.key) && (
                           <Badge variant="outline" className="h-4 gap-1 px-1.5 text-[10px]">
-                            <Lock className="size-2.5" /> {t('环境变量锁定', 'Env locked')}
+                            <Lock className="size-2.5" /> {t('ENV', 'ENV')}
                           </Badge>
                         )}
                       </div>
-                      <p className="text-[11px] text-muted-foreground">{row.hint}</p>
                     </div>
                   </div>
 
                   <div className="grid gap-2.5 sm:grid-cols-2">
                     <div className="flex flex-col gap-1">
                       <Label className="text-[11px] text-muted-foreground">{t('显示内容', 'Display Name')}</Label>
-                      <Select
+                      <OptionPicker
                         disabled={locked}
                         value={parsed.mode}
-                        onValueChange={next => {
+                        size="sm"
+                        ariaLabel={t('显示内容', 'Display Name')}
+                        options={[
+                          ...row.nameOptions,
+                          ...(parsed.mode === 'custom'
+                            ? [{value: 'custom', label: t('自定义模板', 'Custom')}]
+                            : []),
+                        ]}
+                        onChange={next => {
                           setScenario(row.scene)
                           const nextMode = next as PrefixNameMode
                           if (nextMode === 'custom') {
@@ -597,25 +596,7 @@ export function MessageStyleEditor({
                           }
                           onSetValues({[row.key]: buildPrefixTemplate(nextMode, parsed.decoration)})
                         }}
-                      >
-                        <SelectTrigger className="h-8 text-xs">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectGroup>
-                            {row.nameOptions.map(opt => (
-                              <SelectItem key={opt.value} value={opt.value}>
-                                {opt.label}
-                              </SelectItem>
-                            ))}
-                            {parsed.mode === 'custom' && (
-                              <SelectItem value="custom">
-                                {t('自定义模板（在下方高级源码修改）', 'Custom Template (Edit in Advanced)')}
-                              </SelectItem>
-                            )}
-                          </SelectGroup>
-                        </SelectContent>
-                      </Select>
+                      />
                     </div>
 
                     {showDecoration && (

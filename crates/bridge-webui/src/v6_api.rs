@@ -124,6 +124,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             patch(handle_group_nickname).post(handle_group_nickname),
         )
         .route("/groups/solitaire", post(handle_group_solitaire))
+        .route("/groups/solitaire/join", post(handle_group_solitaire_join))
         .route(
             "/config",
             get(handle_v6_config_get).patch(handle_v6_config_patch),

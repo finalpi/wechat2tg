@@ -16,7 +16,7 @@ fn metadata(data: &McpSettings) -> Value {
         .into_iter()
         .filter(|k| overridden(k))
         .collect::<Vec<_>>();
-    json!({"enabled":data.enabled,"available":effective.valid_credentials(),"endpoint":data.endpoint,
+    json!({"enabled":effective.enabled,"available":effective.valid_credentials(),"endpoint":data.endpoint,
         "scriptPath":data.script_path,"revision":digest(data),"writeConfigured":!effective.write.is_empty(),
         "readConfigured":!effective.read.is_empty(),"envOverridden":overrides})
 }

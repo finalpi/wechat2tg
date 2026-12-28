@@ -140,9 +140,41 @@ impl Bridge {
             warn!(%e,"cannot associate Telegram send with receipt");
         }
         let request_id = format!("telegram:{}:{mid}:{part}", binding.tg_chat_id);
-        let details = serde_json::json!({"origin":"telegram","clientMsgId":receipt.effective_client_msg_id(),"createTime":timestamp,
+        let mut details = serde_json::json!({"origin":"telegram","clientMsgId":receipt.effective_client_msg_id(),"createTime":timestamp,
             "telegram":{"chatId":binding.tg_chat_id.to_string(),"messageId":mid.to_string(),"part":part,
                          "threadId":binding.tg_topic_id,"conversationWxId":binding.wxid}});
+        let mut effective_body = body.to_owned();
+        if matches!(kind, "file" | "audio") && !effective_body.trim().is_empty() {
+            details["title"] = serde_json::json!(effective_body.trim());
+        }
+        if let Some(ref att_id) = attachment_id
+            && let Ok(Some(meta)) = self.store.get_legacy_media(att_id).await
+        {
+            if let Some(name) = meta
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if details.get("title").and_then(|v| v.as_str()).is_none_or(|s| s.trim().is_empty()) {
+                    details["title"] = serde_json::json!(name);
+                }
+                if matches!(kind, "file" | "audio") && effective_body.trim().is_empty() {
+                    effective_body = name.to_owned();
+                }
+            }
+            if let Some(size) = meta.get("size").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                details["size"] = serde_json::json!(size);
+            }
+            if let Some(mime) = meta
+                .get("mime")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                details["mime"] = serde_json::json!(mime);
+            }
+        }
         let mut row = InboxMessage {
             id: 0,
             request_id: Some(request_id),
@@ -157,14 +189,14 @@ impl Bridge {
                 }
                 .into(),
             ),
-            body: body.to_owned(),
+            body: effective_body.clone(),
             direction: "outgoing".into(),
             msg_type: Some(kind.into()),
             status: status.into(),
             timestamp,
             attachment_id,
             telegram_status: Some("synced".into()),
-            source: Some(serde_json::json!({"origin":"telegram","Content":body}).to_string()),
+            source: Some(serde_json::json!({"origin":"telegram","Content":effective_body}).to_string()),
             details: Some(details.to_string()),
             body_format: None,
             hidden: 0,

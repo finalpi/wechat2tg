@@ -1,8 +1,9 @@
 import {useEffect, useState} from 'react'
+import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
 import {Label} from '@/components/ui/label'
-import {Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select'
+import {OptionPicker} from '@/components/ui/option-picker'
 import {ApiError, request} from '@/lib/api'
 import {useI18n} from '@/lib/i18n'
 
@@ -54,17 +55,31 @@ export function TelegramDisplayOverrides({token}: {token: string}) {
     } finally {setBusy(false)}
   }
 
+  const globalEnvLocked = snapshot.available && snapshot.envOverridden && scope.trim() === ''
   return <section className="flex flex-col gap-3">
-    <h3 className="text-sm font-medium text-muted-foreground">{t('Telegram 展示覆盖', 'Telegram Display Overrides')}</h3>
-    {!snapshot.available ? <p className="text-xs text-muted-foreground">{t('绑定并启动 Telegram 机器人后可管理。', 'Available once the Telegram bot is bound and running.')}</p> : <>
-      <p className="text-xs text-muted-foreground">{t('留空编辑全局覆盖；填写聊天 ID 编辑单个聊天。「继承」移除该条覆盖。', 'Leave Chat ID empty for global mode, or enter a Chat ID for a single chat. Choose "Inherit" to remove an override.')}{snapshot.envOverridden && t('全局模式当前由 ENV 覆盖；指定聊天的模式仍单独生效。', ' Global mode is currently overridden by ENV; per-chat overrides still apply.')}</p>
+    <div className="flex items-center gap-1.5">
+      <h3 className="text-sm font-medium text-muted-foreground">{t('Telegram 展示覆盖', 'Telegram Display Overrides')}</h3>
+      {globalEnvLocked && (
+        <Badge variant="secondary" title={t('全局模式由环境变量 TELEGRAM_DISPLAY_MODE 提供', 'Global mode set by env TELEGRAM_DISPLAY_MODE')} className="h-4 px-1.5 text-[10px] font-normal">
+          {t('环境变量', 'ENV')}
+        </Badge>
+      )}
+    </div>
+    {!snapshot.available ? <p className="text-xs text-muted-foreground">{t('绑定 Telegram 后可用', 'Available after connecting Telegram')}</p> : <>
       <div className="flex flex-wrap items-end gap-2">
-        <div className="flex flex-col gap-2"><Label htmlFor="display-chat-id">{t('Telegram 聊天 ID', 'Telegram Chat ID')}</Label><Input id="display-chat-id" value={scope} maxLength={17} disabled={busy} onChange={e => choose(e.target.value)} /></div>
-        <Select value={mode} onValueChange={(value: Mode) => setMode(value)} disabled={busy}>
-          <SelectTrigger aria-label={t('展示覆盖模式', 'Display override mode')}><SelectValue /></SelectTrigger>
-          <SelectContent><SelectGroup>{Object.entries(modes).map(([key, label]) => <SelectItem key={key} value={key}>{label}</SelectItem>)}</SelectGroup></SelectContent>
-        </Select>
-        <Button type="button" variant="outline" disabled={busy} onClick={() => void save()}>{t('保存展示覆盖', 'Save Override')}</Button>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="display-chat-id">{t('聊天 ID（留空为全局）', 'Chat ID (empty = global)')}</Label>
+          <Input id="display-chat-id" value={scope} maxLength={17} disabled={busy} placeholder={t('留空编辑全局', 'Global')} onChange={e => choose(e.target.value)} />
+        </div>
+        <OptionPicker
+          value={mode}
+          disabled={busy || globalEnvLocked}
+          ariaLabel={t('展示模式', 'Display mode')}
+          size="sm"
+          options={Object.entries(modes).map(([key, label]) => ({value: key, label}))}
+          onChange={value => setMode(value as Mode)}
+        />
+        <Button type="button" variant="outline" size="sm" disabled={busy || globalEnvLocked} onClick={() => void save()}>{t('保存', 'Save')}</Button>
       </div>
       <div className="flex flex-wrap gap-1">
         <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => choose('')}>{t('全局：{mode}', 'Global: {mode}', {mode: modes[snapshot.global]})}</Button>

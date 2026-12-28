@@ -1,6 +1,7 @@
 import {useCallback, useEffect, useRef, useState} from 'react'
 import {CfArrowLeft, CfArrowUp, CfBroom, CfSearch} from '@/components/campfire-icons'
 import {Spinner} from '@/components/ui/spinner'
+import {InfiniteScrollSentinel} from '@/components/ui/infinite-scroll-sentinel'
 import {ContactAvatar} from './message-content'
 import {messagesApi, messageError, type ChatMessage, type Contact} from '@/lib/messages-api'
 import {formatConversationTime} from '@/lib/wechat-time'
@@ -253,17 +254,11 @@ export function CampfireSearch({
                   </button>
                 )
               })}
-              {hasMore && (
-                <button
-                  type="button"
-                  disabled={loadingMore}
-                  onClick={() => void runSearch(submitted, true, before)}
-                  className="mt-1 inline-flex items-center justify-center gap-1.5 self-center rounded-full border border-border bg-background px-4 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
-                >
-                  {loadingMore && <Spinner className="size-3" />}
-                  {t('加载更多结果', 'Load more results')}
-                </button>
-              )}
+              <InfiniteScrollSentinel
+                hasMore={hasMore}
+                loading={loadingMore}
+                onLoadMore={() => void runSearch(submitted, true, before)}
+              />
             </div>
           )}
         </div>

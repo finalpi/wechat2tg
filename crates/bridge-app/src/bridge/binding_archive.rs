@@ -237,12 +237,27 @@ impl Bridge {
     }
 
     /// Auto-creates a Telegram binding for `wxid` when WebUI sends a message in coexist mode
+    /// Live-effective `AUTO_CREATE_GROUPS` / `AUTO_CREATE_GROUP` setting (env > DB > startup fallback).
+    pub(super) async fn auto_create_group_enabled(&self) -> bool {
+        if let Ok(raw) = std::env::var("AUTO_CREATE_GROUP")
+            && !raw.trim().is_empty()
+        {
+            return matches!(raw.trim().to_ascii_lowercase().as_str(), "true" | "1");
+        }
+        if let Ok(Some(raw)) =
+            bridge_webui::v6_setting(self.store.as_ref(), "AUTO_CREATE_GROUPS").await
+        {
+            return matches!(raw.trim().to_ascii_lowercase().as_str(), "true" | "1");
+        }
+        self.cfg.auto_create_group
+    }
+
     /// with `AUTO_CREATE_GROUPS=true` (`v6` parity).
     pub(crate) async fn ensure_binding_for_wxid_webui(&self, wxid: &str) -> Result<Option<Binding>> {
         if let Some(b) = self.store.get_binding_by_wxid(wxid).await? {
             return Ok(Some(b));
         }
-        if !self.cfg.auto_create_group {
+        if !self.auto_create_group_enabled().await {
             return Ok(None);
         }
         let Some(self_wxid) = self.active_wxid().await else {
@@ -288,7 +303,7 @@ impl Bridge {
             // Existing destinations only move on an explicit /fold or /popout.
             return Ok(Some(b));
         }
-        if !self.cfg.auto_create_group {
+        if !self.auto_create_group_enabled().await {
             return Ok(None);
         }
         // Only block auto-recreation on hard conflicts (ambiguous/legacy conflict), NOT ordinary /unbind.

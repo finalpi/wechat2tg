@@ -94,10 +94,7 @@ export function DesktopSettingsNavigation({categories: groups, active, onSelect}
                 >
                   <Icon className="size-4" />
                 </span>
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate text-sm font-medium">{page.label}</span>
-                  {page.caption && <span className="truncate text-[11px] text-muted-foreground">{page.caption}</span>}
-                </span>
+                <span className="min-w-0 flex-1 truncate text-sm font-medium">{page.label}</span>
               </button>
             )
           })}

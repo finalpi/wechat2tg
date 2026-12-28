@@ -7,7 +7,7 @@ import {Switch} from '@/components/ui/switch'
 import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
 import {Badge} from '@/components/ui/badge'
 import {Alert, AlertDescription} from '@/components/ui/alert'
-import {Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select'
+import {OptionPicker} from '@/components/ui/option-picker'
 import {Spinner} from '@/components/ui/spinner'
 import {api, request, ApiError, type ConfigSnapshot, type Field} from '@/lib/api'
 import {clearMediaCache} from '@/lib/media-cache'
@@ -35,7 +35,7 @@ import {AppFeedbackProvider} from '@/lib/app-feedback'
 import {GlobalContextMenuProvider} from '@/lib/context-menu'
 import {useI18n} from '@/lib/i18n'
 import type {ComposerDraft} from '@/features/message-composer'
-import {Languages, MessageSquare} from 'lucide-react'
+import {HelpCircle, Languages, MessageSquare} from 'lucide-react'
 
 type FieldValue = string | number | boolean
 
@@ -105,11 +105,12 @@ function Auth({onAuthed}: {onAuthed: (token: string) => void}) {
   )
 }
 
-function FieldControl({field, value, onChange, disabled}: {
+function FieldControl({field, value, onChange, disabled, envLocked}: {
   field: Field
   value: FieldValue
   onChange: (value: FieldValue) => void
   disabled: boolean
+  envLocked?: boolean
 }) {
   const {t} = useI18n()
   if (field.type === 'boolean') {
@@ -122,31 +123,32 @@ function FieldControl({field, value, onChange, disabled}: {
     const optionLabel = (option: string) => {
       if (!option) return t('直连', 'Direct')
       if (field.key === 'VOICE_TRANSCRIPT_PROVIDER') {
-        if (option === 'wechat') return t('微信原生（默认，无需 API Key）', 'WeChat Native (default, no API key)')
-        if (option === 'tencent') return t('腾讯云 ASR', 'Tencent Cloud ASR')
-        if (option === 'auto') return t('自动（优先腾讯云，回退微信原生）', 'Auto (Tencent first, fallback to WeChat)')
+        if (option === 'wechat') return t('微信原生', 'WeChat Native')
+        if (option === 'tencent') return t('腾讯云 ASR', 'Tencent ASR')
+        if (option === 'auto') return t('自动', 'Auto')
       }
       if (field.key === 'language') {
-        if (option === 'zh-CN') return '中文 (zh-CN)'
-        if (option === 'en-US') return 'English (en-US)'
+        if (option === 'zh-CN') return '中文'
+        if (option === 'en-US') return 'English'
       }
       return option
     }
+    const opts = (field.options || []).map(option => ({value: option, label: optionLabel(option)}))
     return (
-      <Select value={String(value ?? '') || '__direct__'} disabled={disabled} onValueChange={value => onChange(value === '__direct__' ? '' : value)}>
-        <SelectTrigger id={field.key} className="w-full"><SelectValue /></SelectTrigger>
-        <SelectContent><SelectGroup>
-          {(field.options || []).map(option => (
-            <SelectItem key={option} value={option || '__direct__'}>{optionLabel(option)}</SelectItem>
-          ))}
-        </SelectGroup></SelectContent>
-      </Select>
+      <OptionPicker
+        id={field.key}
+        value={String(value ?? '')}
+        options={opts}
+        disabled={disabled}
+        ariaLabel={field.label}
+        onChange={onChange}
+      />
     )
   }
   if (field.type === 'password') {
     return (
       <Input id={field.key} type="password" value={String(value ?? '')} disabled={disabled} autoComplete="off"
-        placeholder={field.required ? t('必填', 'Required') : t('留空保持不变', 'Leave empty to keep unchanged')}
+        placeholder={envLocked ? t('已由环境变量配置', 'Configured via env') : field.required ? t('必填', 'Required') : t('留空保持不变', 'Leave empty to keep unchanged')}
         onChange={e => onChange(e.target.value)} />
     )
   }
@@ -235,7 +237,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
   }
 
   const setField = (field: Field, value: FieldValue) => {
-    if (busy) return
+    if (busy || snapshot?.envOverridden?.includes(field.key)) return
     const saved = snapshot?.values[field.key]
     const next = {...draft}
     if (String(value) === String(saved ?? '') && field.type !== 'password') delete next[field.key]
@@ -378,9 +380,9 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
   }
 
   const hasDraft = Object.keys(draft).length > 0
-  let envSectionTitle = t('服务配置（重启生效）', 'Service Configuration (Restart Required)')
-  if (active === 'templates') envSectionTitle = t('消息模板（实时生效）', 'Message Templates (Live)')
-  else if (active === 'ai') envSectionTitle = t('AI 接口（实时生效）', 'AI Endpoint (Live)')
+  let envSectionTitle = t('服务配置', 'Service')
+  if (active === 'templates') envSectionTitle = t('消息模板', 'Templates')
+  else if (active === 'ai') envSectionTitle = t('AI 接口', 'AI Endpoint')
 
   const settingsBody = () => {
     if (!snapshot) {
@@ -465,7 +467,6 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
         <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-4 md:px-6">
           <div className="flex min-w-0 flex-col">
             <h2 className="truncate text-sm font-semibold tracking-tight">{activeGroup?.label || t('设置', 'Settings')}</h2>
-            {activeGroup?.caption && <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">{activeGroup.caption}</span>}
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <Button variant="ghost" size="sm" className="rounded-[6px] text-xs" onClick={toggleLocale} title={t('切换为英文界面', 'Switch to Chinese')}>
@@ -538,19 +539,43 @@ function Section({title, fields, currentValue, setField, busy, envOverridden}: {
   return (
     <div className="flex flex-col gap-4">
       <h3 className="text-sm font-medium text-muted-foreground">{title}</h3>
-      {fields.map(field => (
-        <div key={field.key} className={cn('grid gap-2', field.type === 'boolean' ? 'grid-cols-[1fr_auto] items-center' : '')}>
-          <div className="flex flex-col gap-1">
-            <Label htmlFor={field.key}>
-              {field.label}{field.required && <span className="text-destructive"> *</span>}
-            </Label>
-            {field.description && <p className="text-xs text-muted-foreground">{field.description}</p>}
-            {envOverridden?.includes(field.key) && <p className="text-xs text-muted-foreground"><Badge variant="outline">{t('ENV 覆盖', 'ENV Override')}</Badge> {t('当前运行使用 {key}；这里编辑的是数据库值。', 'Currently using {key} from env; edits here update the database value.', {key: field.key})}</p>}
+      {fields.map(field => {
+        const isEnvLocked = Boolean(envOverridden?.includes(field.key))
+        return (
+          <div key={field.key} className={cn('grid gap-2', field.type === 'boolean' ? 'grid-cols-[1fr_auto] items-center' : '')}>
+            <div className="flex items-center gap-1.5">
+              <Label htmlFor={field.key}>
+                {field.label}{field.required && <span className="text-destructive"> *</span>}
+              </Label>
+              {field.description && (
+                <span
+                  title={field.description}
+                  aria-label={field.description}
+                  className="inline-flex cursor-help text-muted-foreground/50 transition-colors hover:text-muted-foreground"
+                >
+                  <HelpCircle className="size-3.5" />
+                </span>
+              )}
+              {isEnvLocked && (
+                <Badge
+                  variant="secondary"
+                  title={t('当前值由环境变量 {key} 提供，无法在此修改', 'Provided by env {key} (read-only)', {key: field.key})}
+                  className="h-4 px-1.5 text-[10px] font-normal"
+                >
+                  {t('环境变量', 'ENV')}
+                </Badge>
+              )}
+            </div>
+            <FieldControl
+              field={field}
+              value={currentValue(field)}
+              disabled={busy || isEnvLocked}
+              envLocked={isEnvLocked}
+              onChange={value => setField(field, value)}
+            />
           </div>
-          <FieldControl field={field} value={currentValue(field)} disabled={busy}
-            onChange={value => setField(field, value)} />
-        </div>
-      ))}
+        )
+      })}
     </div>
   )
 }

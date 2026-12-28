@@ -543,13 +543,18 @@ impl Bridge {
                                 .as_ref()
                                 .err()
                                 .is_some_and(is_definite_wechat_send_rejection);
+                            let journal_body = if matches!(journal_kind, "file" | "audio") {
+                                dl.file_name.as_str()
+                            } else {
+                                ""
+                            };
                             self.journal_telegram_with_failure(
                                 &binding,
                                 i64::from(message_id),
                                 &wxid,
                                 "media",
                                 journal_kind,
-                                "",
+                                journal_body,
                                 attachment,
                                 &receipt,
                                 definite_fail,
@@ -1625,6 +1630,8 @@ impl Bridge {
         let _echo_guard = conv_lock.lock().await;
         let mut did_mention = false;
         let mut attachment = None;
+        let mut media_title: Option<String> = None;
+        let mut media_kind_override: Option<&'static str> = None;
         let non_owner_name = if !is_owner {
             msg.from.as_ref().and_then(format_tg_user_display_name)
         } else {
@@ -2275,6 +2282,7 @@ impl Bridge {
                                 // Long/large Telegram animations fall back to WeChat video (<=25 MiB) or file (`v6` parity).
                                 if bytes.len() <= 25 * 1024 * 1024 {
                                     attachment = self.cache_inbound_file(&bytes, fname, "video").await;
+                        media_kind_override = Some("video");
                                     let thumb = self
                                         .media
                                         .extract_video_thumbnail_jpeg(&bytes)
@@ -2458,6 +2466,8 @@ impl Bridge {
                 non_owner_name.as_deref(),
                 &fallback,
             );
+            media_title = Some(wx_fname.clone());
+            media_kind_override = Some("audio");
             self.send_tg_file(&wxid, &binding.wxid, &msg, &wx_fname, size)
                 .await
         } else if let Some(audio) = &msg.audio {
@@ -2484,6 +2494,8 @@ impl Bridge {
                         non_owner_name.as_deref(),
                         fname,
                     );
+                    media_title = Some(wx_fname.clone());
+                    media_kind_override = Some("audio");
                     attachment = self.cache_inbound_file(&bytes, fname, "file").await;
                     self.wx
                         .send_file(&wxid, &binding.wxid, &wx_fname, bytes)
@@ -2502,6 +2514,7 @@ impl Bridge {
                 non_owner_name.as_deref(),
                 doc.file_name.as_deref().unwrap_or("file.bin"),
             );
+            media_title = Some(wx_fname.clone());
             self.send_tg_file(&wxid, &binding.wxid, &msg, &wx_fname, size)
                 .await
         } else if let Some(doc) = &msg.document {
@@ -2524,6 +2537,7 @@ impl Bridge {
                         non_owner_name.as_deref(),
                         fname,
                     );
+                    media_title = Some(wx_fname.clone());
                     let ext_lower = fname
                         .rsplit('.')
                         .next()
@@ -2556,6 +2570,7 @@ impl Bridge {
                             (bytes, fname)
                         };
                         attachment = self.cache_inbound_file(&img_bytes, img_name, "image").await;
+                        media_kind_override = Some("image");
                         let padded =
                             pad_small_image_for_wechat(&img_bytes, img_name).unwrap_or(img_bytes);
                         self.maybe_send_media_sender_label(
@@ -2571,6 +2586,7 @@ impl Bridge {
                     {
                         if bytes.len() <= 1024 * 1024 {
                             attachment = self.cache_inbound_file(&bytes, fname, "image").await;
+                            media_kind_override = Some("emoji");
                             self.maybe_send_media_sender_label(
                                 &wxid,
                                 &binding.wxid,
@@ -2584,6 +2600,7 @@ impl Bridge {
                             && gif.len() <= 1024 * 1024
                         {
                             attachment = self.cache_inbound_file(&gif, fname, "image").await;
+                            media_kind_override = Some("emoji");
                             self.maybe_send_media_sender_label(
                                 &wxid,
                                 &binding.wxid,
@@ -2602,6 +2619,7 @@ impl Bridge {
                         && bytes.len() <= 25 * 1024 * 1024
                     {
                         attachment = self.cache_inbound_file(&bytes, fname, "video").await;
+                        media_kind_override = Some("video");
                         let thumb = self
                             .media
                             .extract_video_thumbnail_jpeg(&bytes)
@@ -2638,21 +2656,25 @@ impl Bridge {
             return;
         };
 
-        let kind = if msg.text.is_some() || msg.contact.is_some() {
-            "text"
-        } else if msg.photo.is_some() {
-            "image"
-        } else if msg.voice.is_some() {
-            "voice"
-        } else if msg.video.is_some() || msg.video_note.is_some() {
-            "video"
-        } else if msg.location.is_some() || msg.venue.is_some() {
-            "location"
-        } else if msg.sticker.is_some() || msg.animation.is_some() {
-            "emoji"
-        } else {
-            "file"
-        };
+        let kind = media_kind_override.unwrap_or_else(|| {
+            if msg.text.is_some() || msg.contact.is_some() {
+                "text"
+            } else if msg.photo.is_some() {
+                "image"
+            } else if msg.voice.is_some() {
+                "voice"
+            } else if msg.video.is_some() || msg.video_note.is_some() {
+                "video"
+            } else if msg.location.is_some() || msg.venue.is_some() {
+                "location"
+            } else if msg.sticker.is_some() || msg.animation.is_some() {
+                "emoji"
+            } else if msg.audio.is_some() {
+                "audio"
+            } else {
+                "file"
+            }
+        });
         let mut definite_rejection: Option<String> = None;
         let receipt = match send_result {
             Ok(receipt) => receipt,
@@ -2695,13 +2717,23 @@ impl Bridge {
             )
             .await;
         }
+        let journal_body = msg
+            .text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(if matches!(kind, "file" | "audio") {
+                media_title.as_deref()
+            } else {
+                None
+            })
+            .unwrap_or_default();
         self.journal_telegram_with_failure(
             &binding,
             msg.message_id,
             &wxid,
             part,
             kind,
-            msg.text.as_deref().unwrap_or_default(),
+            journal_body,
             attachment,
             &receipt,
             definite_rejection.is_some(),

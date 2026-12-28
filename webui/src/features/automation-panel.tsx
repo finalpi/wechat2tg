@@ -19,12 +19,12 @@ import {
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
-import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/components/ui/card'
+import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
 import {Collapsible, CollapsibleContent, CollapsibleTrigger} from '@/components/ui/collapsible'
 import {Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle} from '@/components/ui/dialog'
-import {Field, FieldDescription, FieldGroup, FieldLabel} from '@/components/ui/field'
+import {Field, FieldGroup, FieldLabel} from '@/components/ui/field'
 import {Input} from '@/components/ui/input'
-import {Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select'
+import {OptionPicker} from '@/components/ui/option-picker'
 import {Spinner} from '@/components/ui/spinner'
 import {Switch} from '@/components/ui/switch'
 import {Tabs, TabsContent, TabsList, TabsTrigger} from '@/components/ui/tabs'
@@ -206,14 +206,13 @@ function ScopeSelector({
   return (
     <Field className="gap-2">
       <div className="flex items-center justify-between gap-2">
-        <FieldLabel>{label}</FieldLabel>
+        <FieldLabel title={hint}>{label}</FieldLabel>
         {value.length > 0 && (
           <span className="text-xs text-muted-foreground">
             {t('已选 {n} 个', '{n} selected', {n: value.length})}
           </span>
         )}
       </div>
-      {hint && <FieldDescription>{hint}</FieldDescription>}
       {value.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {value.map(item => (
@@ -762,14 +761,9 @@ export function AutomationPanel({token}: {token: string}) {
     <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
       <CardHeader className="gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle className="flex items-center gap-2 text-base">
-              {t('自动化与 Webhook', 'Automations & Webhooks')}
-            </CardTitle>
-            <CardDescription className="mt-1">
-              {t('一段代码搞定消息处理与外部 Webhook 调用，支持函数复用，保存即生效。', 'Handle messages and external webhooks with one JS function—reusable, no drafts, toggle on/off.')}
-            </CardDescription>
-          </div>
+          <CardTitle className="flex items-center gap-2 text-base">
+            {t('自动化与 Webhook', 'Automations & Webhooks')}
+          </CardTitle>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button size="sm" disabled={busy} onClick={() => openNewRule('webhook')}>
               <Webhook data-icon="inline-start" className="size-3.5" />
@@ -1100,24 +1094,22 @@ export function AutomationPanel({token}: {token: string}) {
                 </Field>
                 <Field>
                   <FieldLabel>{t('触发方式', 'Trigger')}</FieldLabel>
-                  <Select
+                  <OptionPicker
                     value={trigger}
-                    onValueChange={v => {
+                    ariaLabel={t('触发方式', 'Trigger')}
+                    size="sm"
+                    options={[
+                      {value: 'webhook.received', label: t('外部 Webhook', 'Webhook')},
+                      {value: 'message.received', label: t('收到消息', 'Message')},
+                      {value: 'solitaire.received', label: t('群接龙', 'Solitaire')},
+                      {value: 'all', label: t('消息或接龙', 'Any')},
+                    ]}
+                    onChange={v => {
                       const next = v as TriggerKind
                       setTrigger(next)
                       resetStructuredTestInputs(next, activeEditorCode, keyword)
                     }}
-                  >
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        <SelectItem value="webhook.received">{t('外部 Webhook 调用（HTTP POST）', 'External Webhook (HTTP POST)')}</SelectItem>
-                        <SelectItem value="message.received">{t('收到微信 / TG 消息', 'Message received (WeChat / TG)')}</SelectItem>
-                        <SelectItem value="solitaire.received">{t('收到微信群接龙', 'WeChat Solitaire received')}</SelectItem>
-                        <SelectItem value="all">{t('消息或接龙', 'Message or Solitaire')}</SelectItem>
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
+                  />
                 </Field>
               </div>
 
@@ -1132,7 +1124,7 @@ export function AutomationPanel({token}: {token: string}) {
               )}
 
               <ScopeSelector
-                label={trigger === 'webhook.received' ? t('默认发送目标（脚本里可直接 api.sendText(text)）', 'Default Send Targets (use api.sendText(text))') : t('跨会话发送目标（可选）', 'Cross-Chat Targets (Optional)')}
+                label={trigger === 'webhook.received' ? t('默认发送目标', 'Default Targets') : t('跨会话目标（可选）', 'Cross-Chat Targets')}
                 scopes={meta.scopes}
                 value={targets}
                 onChange={setTargets}
@@ -1187,17 +1179,15 @@ export function AutomationPanel({token}: {token: string}) {
 
                 {fnMode === 'reuse' ? (
                   <Field>
-                    <FieldLabel>{t('选择要复用的函数', 'Select Function')}</FieldLabel>
-                    <Select value={scriptId} onValueChange={setScriptId}>
-                      <SelectTrigger><SelectValue placeholder={t('请选择函数', 'Choose a function')} /></SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          {meta.scripts.map(s => (
-                            <SelectItem key={s.id} value={s.id}>{s.name}</SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
+                    <FieldLabel>{t('选择函数', 'Function')}</FieldLabel>
+                    <OptionPicker
+                      value={scriptId}
+                      ariaLabel={t('选择函数', 'Function')}
+                      placeholder={t('请选择函数', 'Choose a function')}
+                      size="sm"
+                      options={meta.scripts.map(s => ({value: s.id, label: s.name}))}
+                      onChange={setScriptId}
+                    />
                   </Field>
                 ) : (
                   <>

@@ -82,7 +82,9 @@ pub(super) async fn config_snapshot(
         "AI_API_KEY": "",
         "OPEN_API_KEY": "",
         "AI_MODEL": ai_model,
-        "AI_SYSTEM_PROMPT": settings.get("AI_SYSTEM_PROMPT").cloned().unwrap_or_default(),
+        "AI_SYSTEM_PROMPT": crate::compat::read_env("AI_SYSTEM_PROMPT")
+            .or_else(|| settings.get("AI_SYSTEM_PROMPT").cloned())
+            .unwrap_or_default(),
     });
 
     let groups = if is_en {
@@ -154,11 +156,16 @@ pub(super) async fn config_snapshot(
 
     let mut defaults = json!({});
     for (key, zh_label, default) in TEMPLATES {
-        let value = match settings.get(key).map(String::as_str) {
-            Some(v) if !(v.trim().is_empty() && !key.ends_with("_GROUP")) => v.to_owned(),
-            _ => default.to_owned(),
+        let env_override = crate::compat::read_env(key);
+        let value = if let Some(ref env_val) = env_override {
+            env_val.clone()
+        } else {
+            match settings.get(key).map(String::as_str) {
+                Some(v) if !(v.trim().is_empty() && !key.ends_with("_GROUP")) => v.to_owned(),
+                _ => default.to_owned(),
+            }
         };
-        if crate::compat::read_env(key).is_some() {
+        if env_override.is_some() {
             env_overridden.push(key.into());
         }
         defaults[key] = json!(default);
@@ -426,20 +433,10 @@ pub(super) async fn handle_v6_config_patch(
     let dynamic_restart = {
         let base_guard = state.startup_env.read().await;
         if let Some(base) = base_guard.as_ref() {
-            let live_keys = [
-                "AI_API_KEY",
-                "AI_API_URL",
-                "AI_MODEL",
-                "AI_CONTEXT_LIMIT",
-                "OPEN_API_KEY",
-                "VOICE_TRANSCRIPT_PROVIDER",
-                "TENCENT_SECRET_ID",
-                "TENCENT_SECRET_KEY",
-            ];
             let all_keys: std::collections::BTreeSet<&String> =
                 base.keys().chain(env.keys()).collect();
             all_keys.into_iter().any(|k| {
-                !live_keys.contains(&k.as_str())
+                !crate::compat::is_live_environment_key(k)
                     && !TEMPLATES.iter().any(|(tk, _, _)| *tk == k.as_str())
                     && base.get(k) != env.get(k)
             })

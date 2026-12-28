@@ -1008,6 +1008,52 @@ fn inbox_to_chat_message_with_ctx_lang(
     if matches!(msg_type.as_str(), "link" | "official_account" | "article") {
         covers::enrich(&mut details, m.source.as_deref(), m.id, article_revoked);
     }
+    if matches!(msg_type.as_str(), "file" | "audio")
+        && let Some(att_id) = m.attachment_id.as_deref().filter(|id| is_strict_media_uuid(id))
+    {
+        let has_title = details
+            .as_ref()
+            .and_then(|d| d.get("title"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_size = details
+            .as_ref()
+            .and_then(|d| d.get("size"))
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0);
+        if (!has_title || !has_size)
+            && let Ok(raw_meta) = std::fs::read(webui_media_dir().join(format!("{att_id}.meta.json")))
+            && let Ok(meta) = serde_json::from_slice::<Value>(&raw_meta)
+        {
+            let mut obj = details
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            if !has_title
+                && let Some(name) = meta
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                obj.insert("title".into(), json!(name));
+            }
+            if !has_size
+                && let Some(size) = meta.get("size").and_then(Value::as_u64).filter(|&n| n > 0)
+            {
+                obj.insert("size".into(), json!(size));
+            }
+            if obj.get("mime").is_none()
+                && let Some(mime) = meta
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                obj.insert("mime".into(), json!(mime));
+            }
+            details = Some(Value::Object(obj));
+        }
+    }
     if is_room_wx
         && details.as_ref().and_then(|d| d.get("mentions")).is_none()
         && let Some(raw_src) = m.source.as_deref()

@@ -5,7 +5,7 @@ import {Input} from '@/components/ui/input'
 import {Textarea} from '@/components/ui/textarea'
 import {Label} from '@/components/ui/label'
 import {Switch} from '@/components/ui/switch'
-import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/components/ui/card'
+import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
 import {Badge} from '@/components/ui/badge'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Collapsible, CollapsibleContent, CollapsibleTrigger} from '@/components/ui/collapsible'
@@ -27,7 +27,7 @@ function TokenRow({scope, configured, envOverride, onAction}: {
         <span className="text-sm font-medium">{label}</span>
         {configured ? <Badge variant="secondary">{t('已配置', 'Configured')}</Badge> : <Badge variant="outline">{t('未配置', 'Not Set')}</Badge>}
       </div>
-      {envOverride ? <Badge variant="outline">{t('ENV 覆盖', 'ENV Override')}</Badge> : <div className="flex items-center gap-2">
+      {envOverride ? <Badge variant="secondary" className="font-normal">{t('环境变量', 'ENV')}</Badge> : <div className="flex items-center gap-2">
         <Button variant="outline" size="sm" onClick={() => onAction('reveal')}>{t('显示', 'Reveal')}</Button>
         <Button variant="outline" size="sm" onClick={() => onAction('rotate')}>{t('重新生成', 'Rotate')}</Button>
       </div>}
@@ -139,23 +139,25 @@ export function McpPanel({token}: {token: string}) {
 
   return (
     <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
-      <CardHeader>
+      <CardHeader className="pb-3">
         <CardTitle>{t('MCP 接入', 'MCP Access')}</CardTitle>
-        <CardDescription>{t('供 AI 客户端调用微信功能的接口。', 'Endpoint for external AI clients to access WeChat tools.')}</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-5">
         <div className="flex items-center justify-between">
-          <div className="flex flex-col gap-1">
+          <div className="flex items-center gap-1.5">
             <Label>{t('启用 MCP', 'Enable MCP')}</Label>
-            <p className="text-xs text-muted-foreground">{meta.envOverridden?.includes('MCP_ENABLED') ? t('当前由 MCP_ENABLED 覆盖；此开关仅保存数据库值。', 'Overridden by MCP_ENABLED env var; toggle updates database value only.') : t('关闭后客户端无法连接。', 'Clients cannot connect while disabled.')}</p>
+            {meta.envOverridden?.includes('MCP_ENABLED') && (
+              <Badge variant="secondary" title={t('当前值由环境变量 MCP_ENABLED 提供，无法在此修改', 'Provided by env MCP_ENABLED (read-only)')} className="h-4 px-1.5 text-[10px] font-normal">
+                {t('环境变量', 'ENV')}
+              </Badge>
+            )}
           </div>
-          <Switch checked={enabled} onCheckedChange={setEnabled} disabled={busy} />
+          <Switch checked={enabled} onCheckedChange={setEnabled} disabled={busy || Boolean(meta.envOverridden?.includes('MCP_ENABLED'))} />
         </div>
 
         <div className="flex flex-col gap-2">
           <Label>{t('访问地址', 'Endpoint URL')}</Label>
-          <Input value={endpoint} placeholder={t('例如 https://example.com/mcp', 'e.g. https://example.com/mcp')} onChange={e => setEndpoint(e.target.value)} />
-          <p className="text-xs text-muted-foreground">{t('远程访问需 HTTPS 结尾为 /mcp。', 'Remote access requires HTTPS ending with /mcp.')}</p>
+          <Input value={endpoint} placeholder="https://example.com/mcp" onChange={e => setEndpoint(e.target.value)} />
         </div>
 
         <TokenRow scope="write" configured={meta.writeConfigured} envOverride={meta.envOverridden?.includes('MCP_TOKEN')} onAction={action => tokenAction('write', action)} />
@@ -171,15 +173,12 @@ export function McpPanel({token}: {token: string}) {
 
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex flex-col gap-0.5">
-              <Label>{t('HTTP 直连配置（推荐 · Cursor / Claude Code / Antigravity）', 'HTTP Direct Config (Recommended · Cursor / Claude Code / Antigravity)')}</Label>
-              <p className="text-xs text-muted-foreground">{t('支持 Streamable HTTP 的现代 AI 客户端直接粘贴即可，无需本地脚本。', 'Modern Streamable HTTP MCP clients connect directly without any local script.')}</p>
-            </div>
+            <Label>{t('HTTP 直连配置', 'HTTP Config')}</Label>
             <Button
               variant="outline"
               size="sm"
               className="shrink-0"
-              onClick={() => copySnippet(httpConfigJson, t('HTTP 直连配置 JSON', 'HTTP config JSON'))}
+              onClick={() => copySnippet(httpConfigJson, t('HTTP 配置', 'HTTP config'))}
             >
               {t('复制 JSON', 'Copy JSON')}
             </Button>
@@ -194,20 +193,17 @@ export function McpPanel({token}: {token: string}) {
 
         <Collapsible className="rounded-xl border border-border/70 bg-background/40">
           <CollapsibleTrigger className="group flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
-            <span>{t('旧版客户端 stdio 桥接模式（仅不支持 HTTP MCP 时需要）', 'Legacy stdio Bridge Mode (only for clients without HTTP MCP)')}</span>
+            <span>{t('stdio 桥接配置', 'Legacy stdio Config')}</span>
             <ChevronRight className="size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
           </CollapsibleTrigger>
           <CollapsibleContent className="flex flex-col gap-4 border-t border-border/60 px-3.5 py-3.5">
             <div className="flex flex-col gap-1.5">
-              <Label>{t('本地桥接脚本路径（wechat-mcp.cjs）', 'Local Bridge Script Path (wechat-mcp.cjs)')}</Label>
+              <Label>{t('脚本路径', 'Script Path')}</Label>
               <Input
                 value={scriptPath}
-                placeholder="/absolute/path/to/wechat2tg/scripts/wechat-mcp.cjs"
+                placeholder="/path/to/wechat2tg/scripts/wechat-mcp.cjs"
                 onChange={e => setScriptPath(e.target.value)}
               />
-              <p className="text-xs text-muted-foreground">
-                {t('仅用于生成下方 stdio 转发配置，不影响服务端运行；不使用旧版 Claude Desktop 等 stdio 客户端可留空。', 'Only used to render the stdio snippet below; does not affect the server. Leave blank if using HTTP directly.')}
-              </p>
             </div>
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">

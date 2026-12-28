@@ -10,6 +10,7 @@ import {
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
 import {Spinner} from '@/components/ui/spinner'
+import {InfiniteScrollSentinel} from '@/components/ui/infinite-scroll-sentinel'
 import {Progress, formatTransferProgress, formatTransferSize} from '@/components/ui/progress'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Field, FieldLabel} from '@/components/ui/field'
@@ -1169,7 +1170,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           {membersBusy && <div role="status" className="flex items-center gap-2 px-3 py-3 text-xs text-muted-foreground"><Spinner />{t('搜索成员中…', 'Searching members…')}</div>}
           {memberError && <span role="alert" className="block p-3 text-sm text-destructive">{memberError}</span>}
           {!membersBusy && !memberError && !memberOptions.length && <span className="block p-3 text-sm text-muted-foreground">{t('未找到群成员。', 'No group members found.')}</span>}
-          {hasMoreMembers && <Button variant="ghost" size="sm" disabled={membersBusy} onPointerDown={event => event.preventDefault()} onClick={moreMembers}>{t('更多成员', 'Load more')}</Button>}
+          <InfiniteScrollSentinel hasMore={hasMoreMembers} loading={membersBusy} onLoadMore={() => void moreMembers()} rootMargin="120px 0px" />
         </div>
         <p className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter 确认 · Esc 关闭', '↑ ↓ Select · Enter Confirm · Esc Close')}</p>
       </div>}

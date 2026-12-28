@@ -5,7 +5,7 @@ import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle} from '@/components/ui/dialog'
 import {Input} from '@/components/ui/input'
 import {Label} from '@/components/ui/label'
-import {Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select'
+import {OptionPicker} from '@/components/ui/option-picker'
 import {Spinner} from '@/components/ui/spinner'
 import {Tabs, TabsContent, TabsList, TabsTrigger} from '@/components/ui/tabs'
 import {ApiError} from '@/lib/api'
@@ -399,29 +399,20 @@ export function AccountConnectDialog({
                     <Label htmlFor="wx-device-type" className="text-xs text-muted-foreground">
                       {t('登录协议 / 设备类型', 'Protocol / Device Type')}
                     </Label>
-                    <Select
+                    <OptionPicker
+                      id="wx-device-type"
                       value={selectedDevice}
                       disabled={wxBusy}
-                      onValueChange={val => {
+                      ariaLabel={t('设备类型', 'Device Type')}
+                      size="sm"
+                      options={deviceOptions.map(opt => ({value: opt, label: deviceTypeLabel(opt)}))}
+                      onChange={val => {
                         setSelectedDevice(val)
                         if (wx.qrDataUrl || wx.state === 'qr_ready' || wx.state === 'scanned') {
                           void startQr(val, true)
                         }
                       }}
-                    >
-                      <SelectTrigger id="wx-device-type" className="h-9 rounded-xl">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          {deviceOptions.map(opt => (
-                            <SelectItem key={opt} value={opt}>
-                              {deviceTypeLabel(opt)}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
+                    />
                   </div>
                   <Button
                     variant="default"

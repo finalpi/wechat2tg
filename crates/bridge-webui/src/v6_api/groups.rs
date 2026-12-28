@@ -871,3 +871,125 @@ pub(super) async fn handle_group_solitaire(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct GroupSolitaireJoinBody {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    #[serde(rename = "messageId", default)]
+    message_id: Option<i64>,
+    #[serde(rename = "remoteId", default)]
+    remote_id: Option<String>,
+    #[serde(default)]
+    entry: String,
+}
+
+async fn resolve_self_group_nickname(
+    state: &WebUiState,
+    self_wxid: &str,
+    room_wxid: &str,
+    session_nickname: &str,
+) -> String {
+    if let Ok(Some(member)) = state.store.get_room_member(room_wxid, self_wxid).await {
+        let name = member.best_name().trim();
+        if !name.is_empty() && name != self_wxid {
+            return name.to_string();
+        }
+    }
+    let nick = session_nickname.trim();
+    if !nick.is_empty() {
+        return nick.to_string();
+    }
+    if let Ok(Some(contact)) = state.store.get_contact(self_wxid).await {
+        let name = contact.display_name().trim();
+        if !name.is_empty() && name != self_wxid {
+            return name.to_string();
+        }
+    }
+    String::new()
+}
+
+pub(super) async fn handle_group_solitaire_join(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<GroupSolitaireJoinBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let room_wxid = body.wx_id.trim();
+    if !(room_wxid.ends_with("@chatroom") || room_wxid.ends_with("@im.chatroom")) {
+        return error(StatusCode::BAD_REQUEST, "invalidRoom");
+    }
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+
+    let mut target_remote_id = body
+        .remote_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if target_remote_id.is_none()
+        && let Some(msg_id) = body.message_id
+        && let Ok(Some(row)) = state.store.get_inbox_message(msg_id).await
+        && let Some(rid) = row
+            .remote_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        target_remote_id = Some(rid.to_string());
+    }
+    let Some(remote_id) = target_remote_id else {
+        return error(StatusCode::BAD_REQUEST, "invalidSolitaire");
+    };
+
+    let entry_trimmed = body.entry.trim();
+    if entry_trimmed.chars().count() > 500 {
+        return error(StatusCode::BAD_REQUEST, "tooLong");
+    }
+    let resolved_entry = if entry_trimmed.is_empty() {
+        resolve_self_group_nickname(&state, &session.wxid, room_wxid, &session.nickname).await
+    } else {
+        entry_trimmed.to_string()
+    };
+    if resolved_entry.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalidSolitaire");
+    }
+
+    match state
+        .wx
+        .send_solitaire_join(&session.wxid, room_wxid, &resolved_entry, &remote_id)
+        .await
+    {
+        wechat_pad::SolitaireOutcome::Joined {
+            title: updated_title,
+            new_msg_id,
+        } => {
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({
+                "ok": true,
+                "outcome": "joined",
+                "entry": resolved_entry,
+                "title": updated_title,
+                "remoteId": new_msg_id,
+            }))
+            .into_response()
+        }
+        wechat_pad::SolitaireOutcome::Rejected { reason } => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "solitaireRejected", "reason": reason })),
+        )
+            .into_response(),
+        wechat_pad::SolitaireOutcome::Unknown => Json(json!({
+            "ok": true,
+            "outcome": "unknown",
+            "entry": resolved_entry,
+        }))
+        .into_response(),
+    }
+}
+

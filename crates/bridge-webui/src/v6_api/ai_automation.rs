@@ -47,20 +47,26 @@ pub(super) fn resolve_ai_config_meta(
             overrides.push(key.to_string());
         }
     }
-    // Show saved DB values in `values` while `envOverridden` indicates ENV override (`v6` parity).
-    let url = settings
-        .get("AI_API_URL")
-        .filter(|s| !s.trim().is_empty())
-        .cloned()
+    // Show actual effective ENV value when overridden; secrets stay masked via `ai_key_set`.
+    let url = crate::compat::read_env("AI_API_URL")
+        .or_else(|| {
+            settings
+                .get("AI_API_URL")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+        })
         .unwrap_or_default();
     let key = settings
         .get("AI_API_KEY")
         .is_some_and(|s| !s.trim().is_empty())
         || crate::compat::read_env("AI_API_KEY").is_some();
-    let model = settings
-        .get("AI_MODEL")
-        .filter(|s| !s.trim().is_empty())
-        .cloned()
+    let model = crate::compat::read_env("AI_MODEL")
+        .or_else(|| {
+            settings
+                .get("AI_MODEL")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+        })
         .unwrap_or_default();
     (url, key, model, overrides)
 }

@@ -14,6 +14,7 @@ import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Spinner} from '@/components/ui/spinner'
+import {InfiniteScrollSentinel} from '@/components/ui/infinite-scroll-sentinel'
 import {Tabs, TabsList, TabsTrigger} from '@/components/ui/tabs'
 import {messagesApi, messageError, type Contact, type MomentItem, type SavedMomentContact} from '@/lib/messages-api'
 import {
@@ -897,15 +898,19 @@ function MomentsWorkspace({
                   </article>
                 )
               })}
-              {scope === 'saved' && savedHasMore && (
-                <Button variant="outline" size="sm" className="self-center rounded-full text-xs" disabled={loadingMore} onClick={() => void fetchSaved(true, items.length, savedFilterWxId, savedQuery)}>
-                  {loadingMore && <Spinner className="size-3" />} {t('加载更多已保存动态', 'Load more saved moments')}
-                </Button>
+              {scope === 'saved' && (
+                <InfiniteScrollSentinel
+                  hasMore={savedHasMore}
+                  loading={loadingMore}
+                  onLoadMore={() => void fetchSaved(true, items.length, savedFilterWxId, savedQuery)}
+                />
               )}
-              {scope !== 'saved' && nextMaxId && (
-                <Button variant="outline" size="sm" className="self-center rounded-full text-xs" disabled={loadingMore} onClick={() => void fetchLive(true, nextMaxId, md5)}>
-                  {loadingMore && <Spinner className="size-3" />} {t('加载更多动态', 'Load more moments')}
-                </Button>
+              {scope !== 'saved' && (
+                <InfiniteScrollSentinel
+                  hasMore={Boolean(nextMaxId)}
+                  loading={loadingMore}
+                  onLoadMore={() => void fetchLive(true, nextMaxId, md5)}
+                />
               )}
             </>
           )}

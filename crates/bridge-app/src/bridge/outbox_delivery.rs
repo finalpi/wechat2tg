@@ -539,25 +539,40 @@ impl Bridge {
                         }
                     }
                 }
-            } else if let Some(delay) = crate::delivery::retry_in(
-                &err,
-                item.attempts,
-                self.cfg.tg_retries,
-                self.cfg.tg_retry_delay_ms,
-            ) {
-                warn!(outbox_id = item.id, attempts = item.attempts, delay, err = %err_msg, "retrying outbox delivery");
-                let _ = self
-                    .store
-                    .mark_outbox_retry(
-                        item.id,
-                        Utc::now().timestamp().saturating_add(delay),
-                        &err_msg,
-                    )
-                    .await;
             } else {
-                error!(outbox_id = item.id, attempts = item.attempts, err = %err_msg, "outbox delivery permanently failed");
-                self.sender_streak.reset(item.tg_chat_id, item.tg_topic_id);
-                if self
+                let live_tg_retries = bridge_webui::v6_setting(self.store.as_ref(), "SEND_TO_TG_MAX_RETRIES")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .filter(|&v| v >= 0)
+                    .unwrap_or(self.cfg.tg_retries);
+                let live_tg_delay = bridge_webui::v6_setting(self.store.as_ref(), "SEND_TO_TG_RETRY_DELAY")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&v| v >= 100)
+                    .unwrap_or(self.cfg.tg_retry_delay_ms);
+                if let Some(delay) = crate::delivery::retry_in(
+                    &err,
+                    item.attempts,
+                    live_tg_retries,
+                    live_tg_delay,
+                ) {
+                    warn!(outbox_id = item.id, attempts = item.attempts, delay, err = %err_msg, "retrying outbox delivery");
+                    let _ = self
+                        .store
+                        .mark_outbox_retry(
+                            item.id,
+                            Utc::now().timestamp().saturating_add(delay),
+                            &err_msg,
+                        )
+                        .await;
+                } else {
+                    error!(outbox_id = item.id, attempts = item.attempts, err = %err_msg, "outbox delivery permanently failed");
+                    self.sender_streak.reset(item.tg_chat_id, item.tg_topic_id);
+                    if self
                     .store
                     .mark_outbox_failed(item.id, &err_msg)
                     .await
@@ -648,6 +663,7 @@ impl Bridge {
                             }
                         }
                     }
+                }
                 }
             }
         }

@@ -435,6 +435,11 @@ export const messagesApi = {
       method: 'POST',
       body: JSON.stringify({wxId, title, first, ...(tail ? {tail} : {})}),
     }),
+  joinSolitaire: (token: string, body: {wxId: string; messageId?: number; remoteId?: string; entry?: string}) =>
+    request<{ok: boolean; outcome: 'joined' | 'unknown'; entry?: string; title?: string; remoteId?: string}>('/api/groups/solitaire/join', token, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   sendLocation: (token: string, wxId: string, latitude: number, longitude: number, title = '', address = '') =>
     request<{ok: boolean; message?: ChatMessage}>('/api/messages/location', token, {
       method: 'POST',
