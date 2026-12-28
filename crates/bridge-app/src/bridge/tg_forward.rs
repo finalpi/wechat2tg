@@ -493,12 +493,20 @@ impl Bridge {
         }
 
         let outcome_html = if op == "m" {
-            match self.execute_merged_tg_forward(&batch, en).await {
-                Ok(n) => {
+            match self
+                .execute_merged_tg_forward(&batch, cb.message.as_ref(), en)
+                .await
+            {
+                Ok(true) => {
+                    // Confirm card and raw forwarded messages were cleanly replaced by
+                    // a unified Telegram chat-record card; nothing left to edit.
+                    return;
+                }
+                Ok(false) => {
                     if en {
-                        format!("✅ Merged & forwarded <b>{n}</b> messages to WeChat.")
+                        format!("✅ Merged & forwarded <b>{count}</b> messages to WeChat.")
                     } else {
-                        format!("✅ 已合并转发 <b>{n}</b> 条消息到微信。")
+                        format!("✅ 已合并转发 <b>{count}</b> 条消息到微信。")
                     }
                 }
                 Err(err) => {
@@ -675,32 +683,33 @@ impl Bridge {
             }
         }
 
-        // 2d. Text -> check `chat_histroy` first, then exact `text` / `quote` body match
-        // (recovers authentic WeChat sender even when `sender_streak` hid the prefix!).
+        // 2d. Text -> check `chat_histroy` first (picking closest timestamp match so nested
+        // forwards of multiple chat histories always resolve to the exact record), then exact
+        // `text` / `quote` body match (recovers authentic WeChat sender even when `sender_streak`
+        // hid the prefix!).
         if let Some(text) = clean_text
             .or(msg.text.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if fwd_uid == Some(self.bot_id) {
-                for row in recent.iter().rev() {
-                    if !matches!(
-                        row.msg_type.as_deref(),
-                        Some("chat_histroy" | "chat_history")
-                    ) {
-                        continue;
-                    }
-                    if (row.timestamp - fwd_ts).abs() > 180 {
-                        continue;
-                    }
-                    let title = row.body.trim();
-                    if (!title.is_empty() && text.contains(title))
-                        || text.contains("聊天记录")
-                        || text.contains("Chat History")
-                    {
-                        return Some(row.clone());
-                    }
-                }
+            if fwd_uid == Some(self.bot_id)
+                && let Some(best_record) = recent
+                    .iter()
+                    .filter(|row| {
+                        matches!(
+                            row.msg_type.as_deref(),
+                            Some("chat_histroy" | "chat_history")
+                        ) && (row.timestamp - fwd_ts).abs() <= 180
+                    })
+                    .filter(|row| {
+                        let title = row.body.trim();
+                        (!title.is_empty() && text.contains(title))
+                            || text.contains("聊天记录")
+                            || text.contains("Chat History")
+                    })
+                    .min_by_key(|row| (row.timestamp - fwd_ts).abs())
+            {
+                return Some(best_record.clone());
             }
             for row in recent.iter().rev() {
                 if !matches!(row.msg_type.as_deref(), Some("text" | "quote") | None) {
@@ -778,17 +787,37 @@ impl Bridge {
                     } else {
                         "聊天记录".into()
                     };
-                    self.record_tg_forwarded_inbox(
-                        &wxid,
-                        &binding.wxid,
-                        &receipt,
-                        "chat_histroy",
-                        title,
-                        49,
-                        19,
-                        Some(&format!("<msg>{appmsg}</msg>")),
-                    )
-                    .await;
+                    let wrapped_xml = format!("<msg>{appmsg}</msg>");
+                    let inbox_row_id = self
+                        .record_tg_forwarded_inbox(
+                            &wxid,
+                            &binding.wxid,
+                            &receipt,
+                            "chat_histroy",
+                            title,
+                            49,
+                            19,
+                            Some(&wrapped_xml),
+                        )
+                        .await;
+                    let self_name = self.resolve_self_nickname(&wxid).await;
+                    let en = self.is_en().await;
+                    if self
+                        .post_unified_tg_record_card(
+                            msg.chat.id,
+                            msg.message_thread_id,
+                            &binding.wxid,
+                            &wxid,
+                            &self_name,
+                            &receipt,
+                            &wrapped_xml,
+                            inbox_row_id,
+                            en,
+                        )
+                        .await
+                    {
+                        let _ = self.tg.delete_message(msg.chat.id, msg.message_id).await;
+                    }
                     return;
                 }
             }
@@ -859,8 +888,9 @@ impl Bridge {
     async fn execute_merged_tg_forward(
         &self,
         batch: &PendingForwardBatch,
+        confirm_msg: Option<&TgMessage>,
         en: bool,
-    ) -> Result<usize> {
+    ) -> Result<bool> {
         let self_name = self.resolve_self_nickname(&batch.wxid).await;
         let latest = self.store.latest_inbox_id().await.unwrap_or(0);
         let recent_cache = if latest > 0 {
@@ -946,18 +976,208 @@ impl Bridge {
             .send_app_xml(&batch.wxid, &batch.binding.wxid, &appmsg, 19)
             .await?;
 
-        self.record_tg_forwarded_inbox(
-            &batch.wxid,
-            &batch.binding.wxid,
-            &receipt,
-            "chat_histroy",
-            title,
-            49,
-            19,
-            Some(&format!("<msg>{appmsg}</msg>")),
-        )
-        .await;
-        Ok(batch.messages.len())
+        let wrapped_xml = format!("<msg>{appmsg}</msg>");
+        let inbox_row_id = self
+            .record_tg_forwarded_inbox(
+                &batch.wxid,
+                &batch.binding.wxid,
+                &receipt,
+                "chat_histroy",
+                title,
+                49,
+                19,
+                Some(&wrapped_xml),
+            )
+            .await;
+
+        let target_chat = confirm_msg
+            .map(|m| m.chat.id)
+            .or_else(|| batch.messages.first().map(|m| m.chat.id))
+            .unwrap_or(batch.binding.tg_chat_id);
+        let target_topic = confirm_msg
+            .and_then(|m| m.message_thread_id)
+            .or(batch.binding.tg_topic_id);
+
+        // Replace the N raw forwarded messages + temporary confirmation prompt with ONE
+        // clean, linked Telegram Chat History Card so the chat stays tidy and the card can
+        // be expanded, downloaded, recalled, or forwarded again as a nested record.
+        let posted = self
+            .post_unified_tg_record_card(
+                target_chat,
+                target_topic,
+                &batch.binding.wxid,
+                &batch.wxid,
+                &self_name,
+                &receipt,
+                &wrapped_xml,
+                inbox_row_id,
+                en,
+            )
+            .await;
+
+        if posted {
+            for m in &batch.messages {
+                let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
+            }
+            if let Some(cm) = confirm_msg {
+                let _ = self.tg.delete_message(cm.chat.id, cm.message_id).await;
+            }
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn post_unified_tg_record_card(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        wx_conv_id: &str,
+        self_wxid: &str,
+        self_name: &str,
+        receipt: &wechat_pad::SendReceipt,
+        wrapped_xml: &str,
+        inbox_row_id: Option<i64>,
+        en: bool,
+    ) -> bool {
+        let Some(parsed_app) = bridge_core::parse_app_msg(wrapped_xml) else {
+            return false;
+        };
+        if parsed_app.record_item.trim().is_empty() {
+            return false;
+        }
+        let record = bridge_core::parse_chat_record_top_level(&parsed_app.record_item);
+        let forwarder_html = format!("<a href=\"https://wx.invalid\">{}</a>", escape_html(self_name));
+        let card_html = bridge_core::render_record_compat_html_with_forwarder(&record, &forwarder_html);
+
+        let mut rows: Vec<Vec<InlineButton>> = Vec::new();
+        if let Some(row_id) = inbox_row_id {
+            let mut totals: HashMap<&str, usize> = HashMap::new();
+            for att in record.attachments.iter().take(20) {
+                *totals.entry(att.kind.as_str()).or_insert(0) += 1;
+            }
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            for (idx, att) in record.attachments.iter().take(20).enumerate() {
+                let seq = {
+                    let c = seen.entry(att.kind.as_str()).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                let many = totals.get(att.kind.as_str()).copied().unwrap_or(0) > 1;
+                let label = match att.kind.as_str() {
+                    "image" => {
+                        if many {
+                            if en { format!("📥 Download Image {seq}") } else { format!("📥 下载图片 {seq}") }
+                        } else if en {
+                            "📥 Download Image".into()
+                        } else {
+                            "📥 下载图片".into()
+                        }
+                    }
+                    "emoji" => {
+                        if many {
+                            if en { format!("📥 Download Sticker {seq}") } else { format!("📥 下载表情 {seq}") }
+                        } else if en {
+                            "📥 Download Sticker".into()
+                        } else {
+                            "📥 下载表情".into()
+                        }
+                    }
+                    "video" => {
+                        if many {
+                            if en { format!("📥 Download Video {seq}") } else { format!("📥 下载视频 {seq}") }
+                        } else if en {
+                            "📥 Download Video".into()
+                        } else {
+                            "📥 下载视频".into()
+                        }
+                    }
+                    _ => {
+                        let short: String = att.file_name.trim().chars().take(24).collect();
+                        if !short.is_empty() {
+                            if en { format!("📥 Download File {short}") } else { format!("📥 下载文件 {short}") }
+                        } else if many {
+                            if en { format!("📥 Download File {seq}") } else { format!("📥 下载文件 {seq}") }
+                        } else if en {
+                            "📥 Download File".into()
+                        } else {
+                            "📥 下载文件".into()
+                        }
+                    }
+                };
+                rows.push(vec![
+                    InlineButton::callback(label, format!("record:{row_id}:{idx}"))
+                        .with_style("primary"),
+                ]);
+            }
+            for (idx, nr) in record.nested_records.iter().take(6).enumerate() {
+                let short: String = nr.title.chars().take(22).collect();
+                let label = if en {
+                    format!("📂 Expand chat history · {short}")
+                } else {
+                    format!("📂 展开聊天记录 · {short}")
+                };
+                rows.push(vec![
+                    InlineButton::callback(label, format!("chrn:row:{row_id}:{idx}"))
+                        .with_style("primary"),
+                ]);
+            }
+        }
+
+        let chunks = bridge_core::split_telegram_html(&card_html, 4000);
+        if chunks.is_empty() {
+            return false;
+        }
+        let last_idx = chunks.len() - 1;
+        let mut first_sent_id: Option<i64> = None;
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let reply_markup = if i == last_idx && !rows.is_empty() {
+                Some(InlineKeyboardMarkup { rows: rows.clone() })
+            } else {
+                None
+            };
+            match self
+                .tg
+                .send_message(
+                    chat_id,
+                    &chunk,
+                    &SendOptions {
+                        topic_id,
+                        reply_markup,
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(sent) => {
+                    if first_sent_id.is_none() && sent.message_id > 0 {
+                        first_sent_id = Some(sent.message_id);
+                    }
+                }
+                Err(_) => return first_sent_id.is_some(),
+            }
+        }
+
+        if let Some(tg_message_id) = first_sent_id
+            && !receipt.new_msg_id.is_empty()
+        {
+            let link = MessageLink {
+                wx_msg_id: receipt.new_msg_id.clone(),
+                wx_conversation_id: wx_conv_id.to_string(),
+                wx_sender_id: self_wxid.to_string(),
+                wx_client_msg_id: receipt
+                    .client_msg_id
+                    .filter(|id| *id > 0)
+                    .or_else(|| (receipt.msg_id > 0).then_some(receipt.msg_id)),
+                tg_chat_id: chat_id,
+                tg_topic_id: topic_id,
+                tg_message_id,
+                created_at: Utc::now().timestamp(),
+            };
+            let _ = self.store.save_message_link(&link).await;
+        }
+        first_sent_id.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1429,7 +1649,7 @@ impl Bridge {
         wire_type: i32,
         app_type: i32,
         source_xml: Option<&str>,
-    ) {
+    ) -> Option<i64> {
         let ts = if receipt.create_time > 0 {
             receipt.create_time
         } else {
@@ -1486,7 +1706,9 @@ impl Bridge {
                 });
                 wui.publish_event(WebUiEvent::Contacts);
             }
+            return Some(id);
         }
+        None
     }
 }
 
