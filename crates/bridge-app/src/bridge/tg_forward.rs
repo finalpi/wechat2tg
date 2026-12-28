@@ -25,6 +25,7 @@ struct PendingForwardBatch {
     binding: Binding,
     wxid: String,
     messages: Vec<TgMessage>,
+    raw_deleted: bool,
 }
 
 #[derive(Default)]
@@ -335,21 +336,30 @@ impl Bridge {
         // Single forwarded message: deliver directly (using zero-upload WeChat fast-paths when matched).
         if batch.messages.len() == 1 {
             let msg = batch.messages.remove(0);
-            self.deliver_single_forwarded_tg_message(msg, batch.binding, batch.wxid)
+            self.deliver_single_forwarded_tg_message(msg, batch.binding, batch.wxid, false)
                 .await;
             return;
         }
 
-        // Multiple forwarded messages: show confirmation card with Merge / One-by-One / Cancel.
+        // Multiple forwarded messages: immediately assemble a local preview ChatRecord (no media
+        // uploads yet), send a Rich confirmation preview card matching normal group chat-record
+        // styling, and delete the raw forwarded bubbles right away so the chat stays tidy.
         let batch_id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         let en = self.is_en().await;
+        let preview_record = self
+            .build_preview_tg_chat_record(&batch.wxid, &batch.messages, en)
+            .await;
         let summary = summarize_tg_batch(&batch.messages, en);
         let hint = if en {
             "Choose how to forward to WeChat:"
         } else {
             "请选择发送到微信的方式："
         };
-        let html = format!("{summary}\n<i>{hint}</i>");
+        let footer_note = if en {
+            format!("{summary} · Choose how to forward to WeChat")
+        } else {
+            format!("{summary} · 请选择发送到微信的方式")
+        };
         let markup = InlineKeyboardMarkup {
             rows: vec![
                 vec![
@@ -360,7 +370,8 @@ impl Bridge {
                             "📦 合并转发"
                         },
                         format!("tgfwd:m:{batch_id}"),
-                    ),
+                    )
+                    .with_style("primary"),
                     InlineButton::callback(
                         if en {
                             "📤 Send One by One"
@@ -377,6 +388,12 @@ impl Bridge {
             ],
         };
 
+        let raw_msg_ids: Vec<(i64, i64)> = batch
+            .messages
+            .iter()
+            .map(|m| (m.chat.id, m.message_id))
+            .collect();
+
         {
             let mut mgr = self.tg_forwards.lock().await;
             mgr.prune_expired();
@@ -387,22 +404,48 @@ impl Bridge {
                     binding: batch.binding,
                     wxid: batch.wxid,
                     messages: batch.messages,
+                    raw_deleted: false,
                 },
             );
         }
 
-        let _ = self
-            .tg
-            .send_message(
+        let preview_sent = if let Some(ref record) = preview_record {
+            self.send_tg_chat_record_card(
                 scope.0,
-                &html,
-                &SendOptions {
-                    topic_id: scope.1,
-                    reply_markup: Some(markup),
-                    ..Default::default()
-                },
+                scope.1,
+                record,
+                None,
+                Some(&footer_note),
+                Some(&markup),
+                Some(&markup),
             )
-            .await;
+            .await
+            .is_some()
+        } else {
+            let fallback_html = format!("{summary}\n<i>{hint}</i>");
+            self.tg
+                .send_message(
+                    scope.0,
+                    &fallback_html,
+                    &SendOptions {
+                        topic_id: scope.1,
+                        reply_markup: Some(markup),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_ok()
+        };
+
+        if preview_sent {
+            for (cid, mid) in raw_msg_ids {
+                let _ = self.tg.delete_message(cid, mid).await;
+            }
+            let mut mgr = self.tg_forwards.lock().await;
+            if let Some(pending) = mgr.pending.get_mut(&batch_id) {
+                pending.raw_deleted = true;
+            }
+        }
     }
 
     /// Handles inline button callbacks for `tgfwd:<op>:<batch_id>`.
@@ -431,15 +474,12 @@ impl Bridge {
                 .tg
                 .answer_callback_query(&cb.id, Some(expired), true)
                 .await;
-            if let Some(m) = cb.message.as_ref() {
+            if let Some(m) = cb.message.as_ref()
+                && self.tg.delete_message(m.chat.id, m.message_id).await.is_err()
+            {
                 let _ = self
                     .tg
-                    .edit_message_text(
-                        m.chat.id,
-                        m.message_id,
-                        &format!("<i>{}</i>", escape_html(expired)),
-                        &SendOptions::default(),
-                    )
+                    .edit_message_reply_markup(m.chat.id, m.message_id, None)
                     .await;
             }
             return;
@@ -455,16 +495,18 @@ impl Bridge {
                 .tg
                 .answer_callback_query(&cb.id, Some(text), false)
                 .await;
-            if let Some(m) = cb.message.as_ref() {
+            if let Some(m) = cb.message.as_ref()
+                && self.tg.delete_message(m.chat.id, m.message_id).await.is_err()
+            {
                 let _ = self
                     .tg
-                    .edit_message_text(
-                        m.chat.id,
-                        m.message_id,
-                        &format!("<i>{}</i>", escape_html(text)),
-                        &SendOptions::default(),
-                    )
+                    .edit_message_reply_markup(m.chat.id, m.message_id, None)
                     .await;
+            }
+            if !batch.raw_deleted {
+                for raw in &batch.messages {
+                    let _ = self.tg.delete_message(raw.chat.id, raw.message_id).await;
+                }
             }
             return;
         }
@@ -485,10 +527,11 @@ impl Bridge {
             .tg
             .answer_callback_query(&cb.id, Some(&working), false)
             .await;
+        // Clear buttons immediately (works on both Rich and compat cards, preventing double-clicks).
         if let Some(m) = cb.message.as_ref() {
             let _ = self
                 .tg
-                .edit_message_text(m.chat.id, m.message_id, &working, &SendOptions::default())
+                .edit_message_reply_markup(m.chat.id, m.message_id, None)
                 .await;
         }
 
@@ -499,7 +542,7 @@ impl Bridge {
             {
                 Ok(true) => {
                     // Confirm card and raw forwarded messages were cleanly replaced by
-                    // a unified Telegram chat-record card; nothing left to edit.
+                    // a unified Rich Telegram chat-record card; nothing left to post.
                     return;
                 }
                 Ok(false) => {
@@ -519,11 +562,13 @@ impl Bridge {
                 }
             }
         } else {
+            let raw_deleted = batch.raw_deleted;
             for msg in batch.messages {
                 self.deliver_single_forwarded_tg_message(
                     msg,
                     batch.binding.clone(),
                     batch.wxid.clone(),
+                    raw_deleted,
                 )
                 .await;
             }
@@ -535,13 +580,18 @@ impl Bridge {
         };
 
         if let Some(m) = cb.message.as_ref() {
+            let chat_id = m.chat.id;
+            let topic_id = m.message_thread_id;
+            let _ = self.tg.delete_message(chat_id, m.message_id).await;
             let _ = self
                 .tg
-                .edit_message_text(
-                    m.chat.id,
-                    m.message_id,
+                .send_message(
+                    chat_id,
                     &outcome_html,
-                    &SendOptions::default(),
+                    &SendOptions {
+                        topic_id,
+                        ..Default::default()
+                    },
                 )
                 .await;
         }
@@ -752,6 +802,7 @@ impl Bridge {
         msg: TgMessage,
         binding: Binding,
         wxid: String,
+        raw_already_deleted: bool,
     ) {
         let extracted = msg
             .text
@@ -815,6 +866,7 @@ impl Bridge {
                             en,
                         )
                         .await
+                        && !raw_already_deleted
                     {
                         let _ = self.tg.delete_message(msg.chat.id, msg.message_id).await;
                     }
@@ -1016,8 +1068,10 @@ impl Bridge {
             .await;
 
         if posted {
-            for m in &batch.messages {
-                let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
+            if !batch.raw_deleted {
+                for m in &batch.messages {
+                    let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
+                }
             }
             if let Some(cm) = confirm_msg {
                 let _ = self.tg.delete_message(cm.chat.id, cm.message_id).await;
@@ -1026,6 +1080,232 @@ impl Bridge {
         }
 
         Ok(false)
+    }
+
+    /// Builds a lightweight local `ChatRecord` preview during confirmation (zero media uploads)
+    /// so the user immediately sees the merged card styling before choosing Merge vs One-by-One.
+    async fn build_preview_tg_chat_record(
+        &self,
+        wxid: &str,
+        messages: &[TgMessage],
+        en: bool,
+    ) -> Option<bridge_core::ChatRecord> {
+        let self_name = self.resolve_self_nickname(wxid).await;
+        let latest = self.store.latest_inbox_id().await.unwrap_or(0);
+        let recent_cache = if latest > 0 {
+            self.store
+                .list_inbox_after(latest.saturating_sub(300), 300)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let esc = escape_html;
+        let mut items_xml = String::new();
+        let mut item_count = 0usize;
+        let mut matched_convs: Vec<String> = Vec::new();
+        let mut resolved_senders: Vec<String> = Vec::new();
+        let mut last_bot_sender: Option<String> = None;
+
+        for (idx, msg) in messages.iter().enumerate() {
+            let fwd_uid = msg.forward_origin_user_id();
+            let from_our_bot = fwd_uid == Some(self.bot_id);
+            let from_owner = self.owner_id() > 0 && fwd_uid == Some(self.owner_id());
+            let extracted_text = msg
+                .text
+                .as_deref()
+                .and_then(|t| extract_wx_invalid_sender_prefix(t, msg.entities.as_deref()));
+            let extracted_caption = msg
+                .caption
+                .as_deref()
+                .and_then(|c| extract_wx_invalid_sender_prefix(c, msg.caption_entities.as_deref()));
+            let extracted_sender = extracted_text
+                .as_ref()
+                .or(extracted_caption.as_ref())
+                .map(|(s, _)| s.as_str());
+            let clean_text_hint = extracted_text
+                .as_ref()
+                .map(|(_, rest)| rest.as_str())
+                .or(msg.text.as_deref());
+
+            let matched_inbox = self
+                .resolve_forwarded_wechat_inbox_with_recent(
+                    msg,
+                    extracted_sender,
+                    clean_text_hint,
+                    Some(&recent_cache),
+                )
+                .await;
+            if let Some(ref orig) = matched_inbox {
+                matched_convs.push(orig.wxid.clone());
+            }
+
+            let sender = extracted_sender
+                .map(str::to_string)
+                .or_else(|| {
+                    matched_inbox.as_ref().and_then(|r| {
+                        if r.direction == "outgoing" {
+                            Some(self_name.clone())
+                        } else {
+                            r.sender_name
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                        }
+                    })
+                })
+                .or_else(|| from_owner.then(|| self_name.clone()))
+                .or_else(|| {
+                    if from_our_bot {
+                        last_bot_sender.clone()
+                    } else {
+                        msg.forward_origin_sender_name()
+                    }
+                })
+                .unwrap_or_else(|| if en { "User".into() } else { "好友".into() });
+
+            if from_our_bot && !sender.is_empty() {
+                last_bot_sender = Some(sender.clone());
+            } else if !from_our_bot {
+                last_bot_sender = None;
+            }
+            if !sender.is_empty() {
+                resolved_senders.push(sender.clone());
+            }
+
+            let ts = msg
+                .forward_origin_date()
+                .filter(|t| *t > 0)
+                .unwrap_or(msg.date);
+            let time_str = format_record_time(ts);
+            let meta_xml = format!(
+                "<sourcename>{}</sourcename><sourcetime>{}</sourcetime><srcMsgCreateTime>{}</srcMsgCreateTime>",
+                esc(&sender),
+                esc(&time_str),
+                ts
+            );
+
+            let body = if let Some(ref orig) = matched_inbox
+                && matches!(
+                    orig.msg_type.as_deref(),
+                    Some("chat_histroy" | "chat_history")
+                )
+            {
+                let nested_title = orig.body.trim();
+                if !nested_title.is_empty() {
+                    nested_title.to_string()
+                } else if en {
+                    "[Chat History]".into()
+                } else {
+                    "[聊天记录]".into()
+                }
+            } else if msg.photo.is_some() {
+                let cap = extracted_caption
+                    .map(|(_, rest)| rest)
+                    .or_else(|| {
+                        msg.caption
+                            .as_deref()
+                            .map(|c| strip_leading_sender_line(c, &sender))
+                    })
+                    .unwrap_or_default();
+                let tag = if en { "[Image]" } else { "[图片]" };
+                if cap.trim().is_empty() {
+                    tag.into()
+                } else {
+                    format!("{tag} {}", cap.trim())
+                }
+            } else if let Some(doc) = msg.document.as_ref() {
+                let fname = doc
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("file");
+                format!("{}{fname}", if en { "[File] " } else { "[文件] " })
+            } else if msg.video.is_some() || msg.video_note.is_some() || msg.animation.is_some() {
+                if en { "[Video]".into() } else { "[视频]".into() }
+            } else if let Some(loc) = msg.location.as_ref() {
+                let title = msg
+                    .venue
+                    .as_ref()
+                    .map(|v| v.title.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("");
+                if !title.is_empty() {
+                    format!("{}{title}", if en { "[Location] " } else { "[位置] " })
+                } else {
+                    format!(
+                        "{}({:.4}, {:.4})",
+                        if en { "[Location] " } else { "[位置] " },
+                        loc.latitude,
+                        loc.longitude
+                    )
+                }
+            } else {
+                let clean = extracted_text
+                    .map(|(_, rest)| rest)
+                    .or_else(|| {
+                        msg.text
+                            .as_deref()
+                            .map(|t| strip_leading_sender_line(t, &sender))
+                    })
+                    .unwrap_or_default();
+                let trimmed = clean.trim();
+                if !trimmed.is_empty() {
+                    trimmed.to_string()
+                } else if en {
+                    "[Message]".into()
+                } else {
+                    "[消息]".into()
+                }
+            };
+
+            items_xml.push_str(&format!(
+                "<dataitem datatype=\"1\" dataid=\"prev_{idx}\"><datadesc>{}</datadesc>{meta_xml}</dataitem>",
+                esc(&body)
+            ));
+            item_count += 1;
+        }
+
+        if item_count == 0 {
+            return None;
+        }
+
+        let title = if let Some(first_conv) = matched_convs.first()
+            && matched_convs.iter().all(|c| c == first_conv)
+        {
+            if first_conv.ends_with("@chatroom") || first_conv.ends_with("@im.chatroom") {
+                if en {
+                    "Group Chat History".to_string()
+                } else {
+                    "群聊的聊天记录".to_string()
+                }
+            } else {
+                let peer_name = if let Ok(Some(c)) = self.store.get_contact(first_conv).await {
+                    let dn = c.display_name();
+                    if !dn.trim().is_empty() {
+                        dn.to_string()
+                    } else {
+                        first_conv.clone()
+                    }
+                } else {
+                    first_conv.clone()
+                };
+                if en {
+                    format!("Chat History for {self_name} and {peer_name}")
+                } else {
+                    format!("{self_name}和{peer_name}的聊天记录")
+                }
+            }
+        } else {
+            derive_merged_title_from_senders(&resolved_senders, en)
+        };
+
+        let recordinfo = format!(
+            "<recordinfo><title>{}</title><datalist count=\"{item_count}\">{items_xml}</datalist></recordinfo>",
+            esc(&title)
+        );
+        Some(bridge_core::parse_chat_record_top_level(&recordinfo))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1049,16 +1329,23 @@ impl Bridge {
         }
         let record = bridge_core::parse_chat_record_top_level(&parsed_app.record_item);
         let forwarder_html = format!("<a href=\"https://wx.invalid\">{}</a>", escape_html(self_name));
-        let card_html = bridge_core::render_record_compat_html_with_forwarder(&record, &forwarder_html);
 
-        let mut rows: Vec<Vec<InlineButton>> = Vec::new();
-        if let Some(row_id) = inbox_row_id {
+        let build_buttons = |embedded_ids: &HashSet<String>| -> Option<InlineKeyboardMarkup> {
+            let row_id = inbox_row_id?;
+            let mut rows: Vec<Vec<InlineButton>> = Vec::new();
+            let candidates: Vec<(usize, &bridge_core::RecordAttachmentRef)> = record
+                .attachments
+                .iter()
+                .enumerate()
+                .filter(|(_, att)| !embedded_ids.contains(&att.id))
+                .take(50)
+                .collect();
             let mut totals: HashMap<&str, usize> = HashMap::new();
-            for att in record.attachments.iter().take(20) {
+            for (_, att) in &candidates {
                 *totals.entry(att.kind.as_str()).or_insert(0) += 1;
             }
             let mut seen: HashMap<&str, usize> = HashMap::new();
-            for (idx, att) in record.attachments.iter().take(20).enumerate() {
+            for (idx, att) in candidates {
                 let seq = {
                     let c = seen.entry(att.kind.as_str()).or_insert(0);
                     *c += 1;
@@ -1114,26 +1401,236 @@ impl Bridge {
             for (idx, nr) in record.nested_records.iter().take(6).enumerate() {
                 let short: String = nr.title.chars().take(22).collect();
                 let label = if en {
-                    format!("📂 Expand chat history · {short}")
+                    format!(
+                        "{}Expand chat history · {short}",
+                        telegram::bot_ui_prefix("📂 ")
+                    )
                 } else {
-                    format!("📂 展开聊天记录 · {short}")
+                    format!(
+                        "{}展开聊天记录 · {short}",
+                        telegram::bot_ui_prefix("📂 ")
+                    )
                 };
                 rows.push(vec![
                     InlineButton::callback(label, format!("chrn:row:{row_id}:{idx}"))
                         .with_style("primary"),
                 ]);
             }
+            (!rows.is_empty()).then_some(InlineKeyboardMarkup { rows })
+        };
+
+        let compat = self.compatible_display(chat_id).await || !self.cfg.rich_messages_enabled;
+        let allow_rich = !compat
+            && !self.tg.is_rich_rejected(chat_id)
+            && record.entries.len() <= 150;
+
+        // Pre-download up to 6 small inline image/emoji previews (identical to `wechat_inbound.rs`)
+        // so Rich chat-record cards display photos inline just like normal incoming group records.
+        let mut rich_attachments: Vec<RichMediaAttachment> = Vec::new();
+        let mut embedded_ids: HashSet<String> = HashSet::new();
+        if allow_rich {
+            let mut total_preview_bytes = 0usize;
+            for att in record
+                .attachments
+                .iter()
+                .filter(|a| matches!(a.kind.as_str(), "image" | "emoji"))
+                .take(12)
+            {
+                if rich_attachments.len() >= 6 {
+                    break;
+                }
+                if att.data_len > 5 * 1024 * 1024 || att.cdn_url.is_empty() || att.cdn_key.is_empty() {
+                    continue;
+                }
+                let raw_opt = self
+                    .wx
+                    .cdn_download_record_image(
+                        self_wxid,
+                        &att.cdn_key,
+                        &att.cdn_url,
+                        &att.data_id,
+                        att.data_len,
+                        &att.full_md5,
+                    )
+                    .await
+                    .ok()
+                    .filter(|b| !b.is_empty() && b.len() <= 5 * 1024 * 1024);
+                let jpeg_res = raw_opt.as_deref().and_then(|raw_img| {
+                    if att.kind == "emoji" {
+                        bridge_media::prepare_record_preview_jpeg_bounded(raw_img, 512).ok()
+                    } else {
+                        prepare_record_preview_jpeg(raw_img).ok()
+                    }
+                });
+                if let Some(jpeg) = jpeg_res
+                    && jpeg.len() <= 3 * 1024 * 1024
+                    && total_preview_bytes + jpeg.len() <= 12 * 1024 * 1024
+                {
+                    total_preview_bytes += jpeg.len();
+                    embedded_ids.insert(att.id.clone());
+                    rich_attachments.push(RichMediaAttachment {
+                        id: att.id.clone(),
+                        file_name: format!("img_{}.jpg", att.id),
+                        bytes: jpeg,
+                    });
+                }
+            }
         }
 
-        let chunks = bridge_core::split_telegram_html(&card_html, 4000);
+        let rich_markup = build_buttons(&embedded_ids);
+        let fallback_markup = build_buttons(&HashSet::new());
+
+        let first_sent_id = self
+            .send_tg_chat_record_card_with_media(
+                chat_id,
+                topic_id,
+                &record,
+                Some(&forwarder_html),
+                None,
+                rich_markup.as_ref(),
+                fallback_markup.as_ref(),
+                &embedded_ids,
+                &rich_attachments,
+            )
+            .await;
+
+        if let Some(tg_message_id) = first_sent_id
+            && !receipt.new_msg_id.is_empty()
+        {
+            let link = MessageLink {
+                wx_msg_id: receipt.new_msg_id.clone(),
+                wx_conversation_id: wx_conv_id.to_string(),
+                wx_sender_id: self_wxid.to_string(),
+                wx_client_msg_id: receipt
+                    .client_msg_id
+                    .filter(|id| *id > 0)
+                    .or_else(|| (receipt.msg_id > 0).then_some(receipt.msg_id)),
+                tg_chat_id: chat_id,
+                tg_topic_id: topic_id,
+                tg_message_id,
+                created_at: Utc::now().timestamp(),
+            };
+            let _ = self.store.save_message_link(&link).await;
+        }
+        first_sent_id.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_tg_chat_record_card(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        record: &bridge_core::ChatRecord,
+        forwarder_html: Option<&str>,
+        footer_note: Option<&str>,
+        rich_markup: Option<&InlineKeyboardMarkup>,
+        fallback_markup: Option<&InlineKeyboardMarkup>,
+    ) -> Option<i64> {
+        self.send_tg_chat_record_card_with_media(
+            chat_id,
+            topic_id,
+            record,
+            forwarder_html,
+            footer_note,
+            rich_markup,
+            fallback_markup,
+            &HashSet::new(),
+            &[],
+        )
+        .await
+    }
+
+    /// Sends a `ChatRecord` using the exact same Rich HTML (`sendRichMessage`) + Compatibility HTML
+    /// fallback chain as incoming WeChat group chat records (`wechat_inbound.rs` + `outbox_delivery.rs`).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_tg_chat_record_card_with_media(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        record: &bridge_core::ChatRecord,
+        forwarder_html: Option<&str>,
+        footer_note: Option<&str>,
+        rich_markup: Option<&InlineKeyboardMarkup>,
+        fallback_markup: Option<&InlineKeyboardMarkup>,
+        embedded_ids: &HashSet<String>,
+        rich_attachments: &[RichMediaAttachment],
+    ) -> Option<i64> {
+        let msg_display = bridge_webui::v6_setting(self.store.as_ref(), "MESSAGE_DISPLAY")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let display_opt = (!msg_display.trim().is_empty()).then_some(msg_display.as_str());
+        let compat = self.compatible_display(chat_id).await || !self.cfg.rich_messages_enabled;
+        let allow_rich = !compat
+            && !self.tg.is_rich_rejected(chat_id)
+            && record.entries.len() <= 150;
+
+        if allow_rich
+            && let Some(mut rich_html) = bridge_core::try_render_record_rich_html_with_display(
+                record,
+                embedded_ids,
+                forwarder_html,
+                display_opt,
+            )
+            .filter(|h| h.len() <= 32_000 && bridge_core::visible_utf16_len(h) <= 32_768)
+        {
+            if let Some(note) = footer_note.map(str::trim).filter(|s| !s.is_empty()) {
+                rich_html.push_str(&format!("\n<hr/>\n<footer>{note}</footer>"));
+            }
+            let rich_opts = SendOptions {
+                topic_id,
+                reply_markup: rich_markup.cloned(),
+                ..Default::default()
+            };
+            match self
+                .tg
+                .send_rich_message(chat_id, &rich_html, rich_attachments, &rich_opts)
+                .await
+            {
+                Ok(sent) if sent.message_id > 0 => return Some(sent.message_id),
+                Ok(_) => return None,
+                Err(ref err) if telegram::is_rich_rejected_err(err) => {
+                    self.tg.reject_rich(chat_id);
+                }
+                Err(TelegramError::Api { code: 400, .. }) if rich_html.contains("<tg-time") => {
+                    let stripped = bridge_core::strip_tg_time_tags(&rich_html);
+                    if let Ok(sent) = self
+                        .tg
+                        .send_rich_message(chat_id, &stripped, rich_attachments, &rich_opts)
+                        .await
+                        && sent.message_id > 0
+                    {
+                        return Some(sent.message_id);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        // Compatibility fallback: `<blockquote expandable>` split safely across 4000-char chunks.
+        let mut compat_html = if matches!(msg_display.trim(), "" | "#[identity]#[br]#[body]") {
+            if let Some(fwd) = forwarder_html {
+                bridge_core::render_record_compat_html_with_forwarder(record, fwd)
+            } else {
+                bridge_core::render_record_compat_html(record)
+            }
+        } else {
+            bridge_core::render_record_compat_html_with_display(record, display_opt)
+        };
+        if let Some(note) = footer_note.map(str::trim).filter(|s| !s.is_empty()) {
+            compat_html.push_str(&format!("\n<i>{note}</i>"));
+        }
+
+        let chunks = bridge_core::split_telegram_html(&compat_html, 4000);
         if chunks.is_empty() {
-            return false;
+            return None;
         }
         let last_idx = chunks.len() - 1;
         let mut first_sent_id: Option<i64> = None;
         for (i, chunk) in chunks.into_iter().enumerate() {
-            let reply_markup = if i == last_idx && !rows.is_empty() {
-                Some(InlineKeyboardMarkup { rows: rows.clone() })
+            let reply_markup = if i == last_idx {
+                fallback_markup.cloned()
             } else {
                 None
             };
@@ -1155,29 +1652,10 @@ impl Bridge {
                         first_sent_id = Some(sent.message_id);
                     }
                 }
-                Err(_) => return first_sent_id.is_some(),
+                Err(_) => return first_sent_id,
             }
         }
-
-        if let Some(tg_message_id) = first_sent_id
-            && !receipt.new_msg_id.is_empty()
-        {
-            let link = MessageLink {
-                wx_msg_id: receipt.new_msg_id.clone(),
-                wx_conversation_id: wx_conv_id.to_string(),
-                wx_sender_id: self_wxid.to_string(),
-                wx_client_msg_id: receipt
-                    .client_msg_id
-                    .filter(|id| *id > 0)
-                    .or_else(|| (receipt.msg_id > 0).then_some(receipt.msg_id)),
-                tg_chat_id: chat_id,
-                tg_topic_id: topic_id,
-                tg_message_id,
-                created_at: Utc::now().timestamp(),
-            };
-            let _ = self.store.save_message_link(&link).await;
-        }
-        first_sent_id.is_some()
+        first_sent_id
     }
 
     #[allow(clippy::too_many_arguments)]
