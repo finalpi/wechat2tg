@@ -386,6 +386,12 @@ pub(super) fn synthetic_tg_message(message_id: i32, chat_id: i64) -> TgMessage {
         venue: None,
         contact: None,
         media_group_id: None,
+        forward_origin: None,
+        forward_from: None,
+        forward_sender_name: None,
+        forward_from_chat: None,
+        forward_from_message_id: None,
+        forward_date: None,
         reply_markup: None,
         reply_to_message: None,
     }

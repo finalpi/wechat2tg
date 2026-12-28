@@ -1577,11 +1577,11 @@ impl Bridge {
                 .as_deref()
                 .is_some_and(|t| t.trim().starts_with('/'))
         {
-            self.enqueue_tg_forward(msg, binding, wxid, sender_id).await;
+            self.enqueue_tg_forward(msg, binding, wxid).await;
             return;
         }
 
-        self.dispatch_bound_telegram_message(msg, binding, wxid, sender_id, is_owner)
+        self.dispatch_bound_telegram_message(msg, binding, wxid, is_owner)
             .await;
     }
 
@@ -1590,7 +1590,6 @@ impl Bridge {
         msg: TgMessage,
         binding: Binding,
         wxid: String,
-        sender_id: i64,
         is_owner: bool,
     ) {
         // The media and its caption are two independent WeChat submissions.

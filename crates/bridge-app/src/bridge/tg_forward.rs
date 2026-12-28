@@ -17,7 +17,6 @@ struct CollectingForwardBatch {
     generation: u64,
     binding: Binding,
     wxid: String,
-    sender_id: i64,
     messages: Vec<TgMessage>,
 }
 
@@ -25,7 +24,6 @@ struct PendingForwardBatch {
     created_at: Instant,
     binding: Binding,
     wxid: String,
-    sender_id: i64,
     messages: Vec<TgMessage>,
 }
 
@@ -220,7 +218,6 @@ impl Bridge {
         msg: TgMessage,
         binding: Binding,
         wxid: String,
-        sender_id: i64,
     ) {
         let scope = (msg.chat.id, msg.message_thread_id);
         let batch_gen = {
@@ -235,7 +232,6 @@ impl Bridge {
                     generation: batch_gen,
                     binding: binding.clone(),
                     wxid: wxid.clone(),
-                    sender_id,
                     messages: Vec::new(),
                 });
             entry.generation = batch_gen;
@@ -281,13 +277,8 @@ impl Bridge {
         // Single forwarded message: deliver directly (using zero-upload WeChat fast-paths when matched).
         if batch.messages.len() == 1 {
             let msg = batch.messages.remove(0);
-            self.deliver_single_forwarded_tg_message(
-                msg,
-                batch.binding,
-                batch.wxid,
-                batch.sender_id,
-            )
-            .await;
+            self.deliver_single_forwarded_tg_message(msg, batch.binding, batch.wxid)
+                .await;
             return;
         }
 
@@ -302,7 +293,7 @@ impl Bridge {
         };
         let html = format!("{summary}\n<i>{hint}</i>");
         let markup = InlineKeyboardMarkup {
-            inline_keyboard: vec![
+            rows: vec![
                 vec![
                     InlineButton::callback(
                         if en {
@@ -337,7 +328,6 @@ impl Bridge {
                     created_at: Instant::now(),
                     binding: batch.binding,
                     wxid: batch.wxid,
-                    sender_id: batch.sender_id,
                     messages: batch.messages,
                 },
             );
@@ -468,7 +458,6 @@ impl Bridge {
                     msg,
                     batch.binding.clone(),
                     batch.wxid.clone(),
-                    batch.sender_id,
                 )
                 .await;
             }
@@ -627,7 +616,6 @@ impl Bridge {
         msg: TgMessage,
         binding: Binding,
         wxid: String,
-        sender_id: i64,
     ) {
         let extracted = msg
             .text
@@ -739,7 +727,7 @@ impl Bridge {
                 clean_msg.caption = (!rest.is_empty()).then_some(rest);
             }
         }
-        self.dispatch_bound_telegram_message(clean_msg, binding, wxid, sender_id, true)
+        self.dispatch_bound_telegram_message(clean_msg, binding, wxid, true)
             .await;
     }
 

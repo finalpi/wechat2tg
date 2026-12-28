@@ -872,7 +872,7 @@ enum PreparedSingleForward {
     },
     File {
         bytes: Option<Vec<u8>>,
-        source_msg: Option<InboxMessage>,
+        source_msg: Option<Box<InboxMessage>>,
         name: String,
         mime: String,
         size: u64,
@@ -995,7 +995,7 @@ async fn prepare_single_forward(
                     .to_string();
                 return PreparedSingleForward::File {
                     bytes: None,
-                    source_msg: Some(msg.clone()),
+                    source_msg: Some(Box::new(msg.clone())),
                     name,
                     mime,
                     size,
