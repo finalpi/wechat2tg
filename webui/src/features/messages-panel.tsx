@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {BellOff, Copy, Info, PanelLeftClose, PanelLeftOpen, Pin, Star, Undo2, Upload} from 'lucide-react'
+import {BellOff, CheckSquare, Copy, Forward, Info, Layers, PanelLeftClose, PanelLeftOpen, Pin, Star, Undo2, Upload, X} from 'lucide-react'
 import {
   CfAiSparkle as Sparkles,
   CfAlert as AlertCircle,
@@ -27,6 +27,7 @@ import {AccountConnectDialog} from './account-connect-dialog'
 import {NotificationSettingsDialog} from './notification-settings'
 import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
 import {ChatInfoDrawer} from './chat-info-drawer'
+import {ForwardMessagesDialog} from './forward-messages-dialog'
 import {UserProfilePopover, type AvatarProfileTarget} from './user-profile-popover'
 import {
   ContactContextMenu,
@@ -370,8 +371,8 @@ function AvatarPressTrigger({
   )
 }
 
-function Conversation({token, contact, online, telegramEnabled, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, findContactByWxId, onSelectContact, focused, onFocus, drawerOpen, onToggleDrawer, onOpenSettings, controls, networkOnline, visible, headerStyle = 'floating', messageLayout = 'split', timestampStyle = 'inline', composerStyle = 'floating'}: {
-  token: string; contact: Contact; online: boolean; telegramEnabled: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; findContactByWxId?: (wxId: string) => Contact | undefined; onSelectContact?: (contact: Contact) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;onOpenSettings?:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean;headerStyle?:'floating'|'bar'|'minimal';messageLayout?:'split'|'stream';timestampStyle?:'inline'|'outside'|'hover';composerStyle?:'floating'|'bar'|'panel'|'card'
+function Conversation({token, contact, knownContacts, online, telegramEnabled, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, findContactByWxId, onSelectContact, focused, onFocus, drawerOpen, onToggleDrawer, onOpenSettings, controls, networkOnline, visible, headerStyle = 'floating', messageLayout = 'split', timestampStyle = 'inline', composerStyle = 'floating'}: {
+  token: string; contact: Contact; knownContacts: Contact[]; online: boolean; telegramEnabled: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; findContactByWxId?: (wxId: string) => Contact | undefined; onSelectContact?: (contact: Contact) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;onOpenSettings?:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean;headerStyle?:'floating'|'bar'|'minimal';messageLayout?:'split'|'stream';timestampStyle?:'inline'|'outside'|'hover';composerStyle?:'floating'|'bar'|'panel'|'card'
 }) {
   const {t} = useI18n()
   const [query, setQuery] = useState('')
@@ -385,6 +386,42 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
   const [error, setError] = useState('')
   const [quote, setQuote] = useState<ChatMessage | null>(draft.quote || null)
   useEffect(() => {draft.quote = quote}, [draft, quote])
+  const [selectMode, setSelectMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set())
+  const [forwardDialog, setForwardDialog] = useState<{messages: ChatMessage[]; mode: 'single' | 'merged'} | null>(null)
+  useEffect(() => {
+    setSelectMode(false)
+    setSelectedIds(new Set())
+    setForwardDialog(null)
+  }, [contact.wxId])
+  useEffect(() => {
+    if (!selectMode || forwardDialog) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectMode(false)
+        setSelectedIds(new Set())
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selectMode, forwardDialog])
+  const toggleSelectMessage = useCallback((id: number) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else if (next.size < 50) next.add(id)
+      return next
+    })
+  }, [])
+  const enterSelectMode = useCallback((initialId: number) => {
+    setSelectMode(true)
+    setSelectedIds(new Set([initialId]))
+    setActiveActionsRowId(null)
+  }, [])
+  const selectedMessages = useMemo(
+    () => rows.filter(r => selectedIds.has(r.id) && r.revokeStatus !== 'revoked' && r.id > 0 && r.id < OPTIMISTIC_ID_BASE),
+    [rows, selectedIds],
+  )
   const [profileTarget, setProfileTarget] = useState<AvatarProfileTarget | null>(null)
   const [mentionRequest, setMentionRequest] = useState<{id: number; member: {wxId: string; name: string; displayName: string}} | null>(null)
   const mentionSeqRef = useRef(0)
@@ -1010,6 +1047,18 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                         <Star className={cn('size-3.5', stickerSaved && 'fill-current')} />
                       </Button>
                     )}
+                    {!revoked && !selectMode && row.id > 0 && row.id < OPTIMISTIC_ID_BASE && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
+                        aria-label={t('转发', 'Forward')}
+                        title={t('转发消息', 'Forward message')}
+                        onClick={() => setForwardDialog({messages: [row], mode: 'single'})}
+                      >
+                        <Forward className="size-3.5" />
+                      </Button>
+                    )}
                     {!revoked && <Button variant="ghost" size="icon" className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-primary" aria-label={t('问 AI', 'Ask AI')} title={t('针对这条消息问 AI（看图/读文档/起草回复）', 'Ask AI about this message')} onClick={() => askAiAboutMessage(row)}><Sparkles className="size-3.5" /></Button>}
                     {canQuote && <Button variant="ghost" size="icon" className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('引用回复', 'Reply')} title={t('引用回复', 'Reply')} onClick={() => setQuote(row)}><Reply className={cn('size-3.5', outgoing && messageLayout !== 'stream' && '-scale-x-100')} /></Button>}
                     {canRevoke && <Button variant="ghost" size="icon" className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('撤回', 'Recall')} title={t('撤回', 'Recall')} disabled={busyIds.has(row.id)} onClick={() => action(row, 'revoke')}><Undo2 className="size-3.5" /></Button>}
@@ -1038,6 +1087,27 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                     icon: <Reply className="size-4" />,
                     label: t('引用回复', 'Reply'),
                     onSelect: () => setQuote(row),
+                  })
+                }
+                if (!revoked && row.id > 0 && row.id < OPTIMISTIC_ID_BASE) {
+                  items.push({
+                    id: 'msg-forward',
+                    icon: <Forward className="size-4" />,
+                    label: t('转发…', 'Forward…'),
+                    onSelect: () => setForwardDialog({messages: [row], mode: 'single'}),
+                  })
+                  items.push({
+                    id: 'msg-multiselect',
+                    icon: <CheckSquare className="size-4" />,
+                    label: selectMode ? t('退出多选', 'Exit selection') : t('多选转发', 'Select multiple'),
+                    onSelect: () => {
+                      if (selectMode) {
+                        setSelectMode(false)
+                        setSelectedIds(new Set())
+                      } else {
+                        enterSelectMode(row.id)
+                      }
+                    },
                   })
                 }
                 if (!revoked) {
@@ -1087,7 +1157,44 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                 }
                 return items.length ? {id: 'message-actions', items} : null
               }
+              const canSelectRow = !revoked && row.id > 0 && row.id < OPTIMISTIC_ID_BASE
+              const isRowSelected = selectMode && selectedIds.has(row.id)
               return <MessageScrollerItem key={row.id} messageId={String(row.id)}>
+                <div
+                  className={cn(
+                    selectMode && 'flex items-center gap-2 rounded-[12px] px-1.5 py-0.5 transition-colors',
+                    selectMode && canSelectRow && 'cursor-pointer hover:bg-foreground/[0.03]',
+                    isRowSelected && 'bg-primary/8',
+                  )}
+                  onClick={selectMode && canSelectRow ? event => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    toggleSelectMessage(row.id)
+                  } : undefined}
+                >
+                  {selectMode && (
+                    <button
+                      type="button"
+                      disabled={!canSelectRow}
+                      aria-label={isRowSelected ? t('取消选择', 'Deselect') : t('选择此消息', 'Select message')}
+                      aria-pressed={isRowSelected}
+                      onClick={event => {
+                        event.stopPropagation()
+                        if (canSelectRow) toggleSelectMessage(row.id)
+                      }}
+                      className={cn(
+                        'flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-colors',
+                        !canSelectRow
+                          ? 'cursor-not-allowed border-border/50 opacity-30'
+                          : isRowSelected
+                            ? 'border-primary bg-primary text-primary-foreground'
+                            : 'border-muted-foreground/45 bg-background/80 hover:border-primary/70',
+                      )}
+                    >
+                      {isRowSelected && <Check className="size-3" />}
+                    </button>
+                  )}
+                  <div className={cn('min-w-0 flex-1', selectMode && 'pointer-events-none')}>
                 <ChatMessageCard
                   outgoing={outgoing}
                   publication={!outgoing && publication}
@@ -1126,10 +1233,12 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                     )
                   })()}
                   quote={!publication && row.details?.replyTo ? <MessageQuoteChip quote={row.details.replyTo} onLocate={locate} /> : undefined}
-                  aside={asideControls}
+                  aside={selectMode ? undefined : asideControls}
                 >
                   <MessageBody token={token} message={row} onLocate={locate} hideQuote={!publication} inlineTimeSpacer={inlineTimestamp && timestampStyle === 'inline'} />
                 </ChatMessageCard>
+                  </div>
+                </div>
               </MessageScrollerItem>
                   })}
                   </div>
@@ -1158,25 +1267,96 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       onOpenChat={onSelectContact}
       onAuthError={onAuthError}
     />
-    <StableMessageComposer
+    <ForwardMessagesDialog
+      open={Boolean(forwardDialog)}
+      onOpenChange={open => {if (!open) setForwardDialog(null)}}
       token={token}
-      contact={contact}
+      sourceContact={contact}
+      messages={forwardDialog?.messages || []}
+      initialMode={forwardDialog?.mode || 'single'}
+      knownContacts={knownContacts}
       online={online && networkOnline}
-      offlineReason={networkOnline?undefined:t('网络已断开，草稿已保留；恢复后请手动发送。', 'Network offline. Your draft is preserved; send manually once back online.')}
-      draft={draft}
-      droppedBatch={droppedBatch}
-      focusAiRequest={focusAiRequest}
-      mentionRequest={mentionRequest}
-      quote={quote}
-      onClearQuote={clearQuote}
-      onSending={sending}
-      onSent={sent}
-      onSendFailed={sendFailed}
+      demo={demo}
+      onForwarded={res => {
+        setSelectMode(false)
+        setSelectedIds(new Set())
+        const selfTarget = res.results.find(r => r.wxId === contact.wxId && r.messages?.length)
+        if (selfTarget?.messages?.length) {
+          selfTarget.messages.forEach(m => {
+            knownRowIds.current.add(m.id)
+            animatedRowIds.current.add(m.id)
+          })
+          updateRows(current => mergeMessages(current, selfTarget.messages!))
+          setSendScrollSeq(seq => seq + 1)
+        }
+        events.emit({event: 'change', data: {type: 'contacts'}})
+      }}
       onAuthError={onAuthError}
-      onOpenSettings={onOpenSettings ? handleOpenSettings : undefined}
-      onContactRenamed={handleContactRenamed}
-      composerStyle={composerStyle}
     />
+    {selectMode ? (
+      <div className="wx-popover-surface shrink-0 border-t border-border/80 bg-card/95 px-4 py-3">
+        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t('退出多选', 'Cancel selection')}
+              onClick={() => {setSelectMode(false); setSelectedIds(new Set())}}
+              className="size-8 rounded-full"
+            >
+              <X className="size-4" />
+            </Button>
+            <span className="text-xs font-medium text-foreground">
+              {t('已选择 {n} 条消息（最多 50 条）', '{n} selected (max 50)', {n: selectedMessages.length})}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={selectedMessages.length === 0}
+              onClick={() => setForwardDialog({messages: selectedMessages, mode: 'single'})}
+              className="rounded-lg text-xs"
+            >
+              <Forward className="size-3.5" />
+              {t('逐条转发', 'Forward One by One')}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={selectedMessages.length === 0}
+              onClick={() => setForwardDialog({messages: selectedMessages, mode: 'merged'})}
+              className="rounded-lg text-xs"
+            >
+              <Layers className="size-3.5" />
+              {t('合并转发', 'Merge & Forward')}
+            </Button>
+          </div>
+        </div>
+      </div>
+    ) : (
+      <StableMessageComposer
+        token={token}
+        contact={contact}
+        online={online && networkOnline}
+        offlineReason={networkOnline?undefined:t('网络已断开，草稿已保留；恢复后请手动发送。', 'Network offline. Your draft is preserved; send manually once back online.')}
+        draft={draft}
+        droppedBatch={droppedBatch}
+        focusAiRequest={focusAiRequest}
+        mentionRequest={mentionRequest}
+        quote={quote}
+        onClearQuote={clearQuote}
+        onSending={sending}
+        onSent={sent}
+        onSendFailed={sendFailed}
+        onAuthError={onAuthError}
+        onOpenSettings={onOpenSettings ? handleOpenSettings : undefined}
+        onContactRenamed={handleContactRenamed}
+        composerStyle={composerStyle}
+      />
+    )}
   </section>
 }
 
@@ -2803,6 +2983,7 @@ export function MessagesPanel({
             connection={connection}
             draft={getDraft(active.wxId)}
             contact={contacts.find(contact => contact.wxId === active.wxId) || active}
+            knownContacts={contacts}
             online={Boolean(status?.wechatOnline)}
             telegramEnabled={status?.telegramEnabled !== false}
             demo={status?.demo}

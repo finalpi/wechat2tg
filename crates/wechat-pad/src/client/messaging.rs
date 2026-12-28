@@ -206,6 +206,83 @@ impl WechatPadClient {
             .await?;
         verify_send_receipt("SendLargeFileBinary", resp, to_wxid)
     }
+}
+
+/// Uploaded WeChat CDN file credentials returned by `/Tools/UploadFileBinary`
+/// without sending a standalone message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedCdnFile {
+    pub media_id: String,
+    pub cdn_url: String,
+    pub cdn_key: String,
+    pub total_len: u64,
+}
+
+/// Parses `@cdn_<cdn_url>_<cdn_key>_<ver>` returned by WeChat `/Tools/UploadFileBinary`.
+pub fn parse_cdn_media_id(media_id: &str) -> Option<(String, String)> {
+    let rest = media_id.trim().strip_prefix("@cdn_")?;
+    let mut parts = rest.split('_');
+    let cdn_url = parts.next()?.trim();
+    let cdn_key = parts.next()?.trim();
+    if cdn_url.is_empty() || cdn_key.is_empty() {
+        return None;
+    }
+    Some((cdn_url.to_string(), cdn_key.to_string()))
+}
+
+impl WechatPadClient {
+    /// Uploads raw bytes via `/Tools/UploadFileBinary` and returns the CDN credentials
+    /// (`cdn_url` + `cdn_key`) without sending a standalone message.
+    pub async fn upload_file_cdn(
+        &self,
+        wxid: &str,
+        file_name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<UploadedCdnFile> {
+        let len_hint = bytes.len() as u64;
+        let part = Part::bytes(bytes)
+            .file_name(file_name.to_string())
+            .mime_str("application/octet-stream")?;
+        let form = Form::new()
+            .text("wxid", wxid.to_string())
+            .part("file", part);
+
+        let upload_resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Tools/UploadFileBinary"))
+            .timeout(Duration::from_secs(300))
+            .multipart(form)
+            .send()
+            .await?
+            .json()
+            .await?;
+        if upload_resp.code != 0 || !upload_resp.success {
+            bail!(
+                "UploadFileBinary failed ({}): {}",
+                upload_resp.code,
+                upload_resp.message
+            );
+        }
+        let data = upload_resp.data.context("UploadFileBinary missing Data")?;
+        let media_id = data
+            .get("mediaId")
+            .and_then(Value::as_str)
+            .context("UploadFileBinary missing mediaId")?
+            .to_string();
+        let total_len = data
+            .get("totalLen")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .unwrap_or(len_hint);
+        let (cdn_url, cdn_key) = parse_cdn_media_id(&media_id)
+            .with_context(|| format!("UploadFileBinary returned non-CDN mediaId: {media_id}"))?;
+        Ok(UploadedCdnFile {
+            media_id,
+            cdn_url,
+            cdn_key,
+            total_len,
+        })
+    }
 
     pub(super) async fn send_file_part(
         &self,

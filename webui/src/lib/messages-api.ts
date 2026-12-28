@@ -46,6 +46,20 @@ export interface BlacklistEntry {
   updated_at: number
 }
 
+export interface ForwardTargetResult {
+  wxId: string
+  ok: boolean
+  partial?: boolean
+  messages?: ChatMessage[]
+  error?: string
+}
+
+export interface ForwardResponse {
+  ok: boolean
+  mode: 'single' | 'merged'
+  results: ForwardTargetResult[]
+}
+
 export function splitConversationPreview(contact: Pick<Contact, 'wxId' | 'name' | 'nickname' | 'kind' | 'lastActivity' | 'lastBody' | 'lastType' | 'lastDirection' | 'lastSenderName'>): {sender?: string; text: string} {
   const rawBody = (contact.lastBody || '').replace(/\s+/g, ' ').trim()
   const type = (contact.lastType || '').trim().toLowerCase()
@@ -562,6 +576,20 @@ export const messagesApi = {
   telegramLogout: (token: string) =>
     request<TelegramAuthStatus>('/api/telegram/auth/logout', token, {method: 'POST', body: '{}'}),
   send: (token: string, body: SendMessage) => request<ChatMessage>('/api/messages', token, {method: 'POST', body: JSON.stringify(body)}),
+  forward: (
+    token: string,
+    body: {
+      targetWxIds: string[]
+      messageIds: number[]
+      mode: 'single' | 'merged'
+      title?: string
+      note?: string
+    },
+  ) =>
+    request<ForwardResponse>('/api/messages/forward', token, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   redPacket: (token:string,id:number) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token),
   openRedPacket: (token:string,id:number,confirmation:string) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token,{method:'POST',body:JSON.stringify({confirm:true,confirmation})}),
   sync: (token: string, id: number, confirm = false) => request<{id: number; telegramStatus: string; revokeTelegramStatus?: string}>(`/api/messages/${id}/sync`, token, {method: 'POST', body: JSON.stringify({confirm})}),

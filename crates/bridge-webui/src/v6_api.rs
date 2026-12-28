@@ -13,6 +13,7 @@ pub mod ai_context;
 mod auth;
 mod config;
 mod contacts;
+mod forward;
 mod groups;
 pub(crate) mod h5_sandbox;
 mod media;
@@ -88,6 +89,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             get(handle_v6_messages_get).post(handle_v6_messages_post),
         )
         .route("/messages/location", post(handle_message_location))
+        .route("/messages/forward", post(forward::handle_messages_forward))
         .route("/messages/{id}/revoke", post(handle_message_revoke))
         .route("/messages/{id}/sync", post(handle_message_sync))
         .route(

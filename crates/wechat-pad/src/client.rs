@@ -18,6 +18,7 @@ mod auth;
 mod directory;
 mod media;
 mod messaging;
+pub use messaging::{UploadedCdnFile, parse_cdn_media_id};
 mod social;
 
 /// One page of contact `VerifyFlag` entries from `POST /Directory/Query`.
