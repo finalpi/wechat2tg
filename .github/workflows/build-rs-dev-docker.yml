@@ -280,6 +280,7 @@ jobs:
               -t "$IMAGE:$APP_VERSION" \
               -t "$IMAGE:rs-v6" \
               -t "$IMAGE:rs-latest" \
+              -t "$IMAGE:latest" \
               "$AMD64_SRC" "$ARM64_SRC" &
             P3=$!
             wait "$P1" "$P2" "$P3"
@@ -317,8 +318,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$CHANNEL" == "stable" ]]; then
-            DOCKER_TAGS="\`$IMAGE:$APP_VERSION\`, \`$IMAGE:rs-v6\`, \`$IMAGE:rs-latest\`"
-            EXTRA_FLAGS=(--latest=false)
+            DOCKER_TAGS="\`$IMAGE:$APP_VERSION\`, \`$IMAGE:rs-v6\`, \`$IMAGE:rs-latest\`, \`$IMAGE:latest\`"
+            EXTRA_FLAGS=(--latest)
           else
             DOCKER_TAGS="\`$IMAGE:$APP_VERSION\`, \`$IMAGE:rs-v6-dev\`, \`$IMAGE:rs-dev\`"
             EXTRA_FLAGS=(--prerelease)

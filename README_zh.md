@@ -25,8 +25,8 @@
 
 **登录顺序：** 配好 Bot → 在机器人私聊发送 `/login` → 按提示完成 Telegram 个人账号登录（已有可用会话会自动跳过）→ 扫码或确认微信登录。Telegram 要求输入验证码不代表 `BOT_TOKEN` 或 `API_ID`/`API_HASH` 填错了。大文件收发（超 20 MiB / 50 MiB，最高 2 GiB）走 Bot 自己的 MTProto 会话，不消耗个人账号通道。
 
-当前正式版：**`rs-v6.0.0`**。镜像发布通道（原生支持 `linux/amd64` 与 `linux/arm64`）：
-- **正式版**（推送标签 `rs-v6.<minor>.<patch>`，如 `rs-v6.0.0`）：`finalpi/wechat2tg:rs-v6.0.0`、`finalpi/wechat2tg:rs-v6`、`finalpi/wechat2tg:rs-latest`（自动创建 GitHub Release）
+当前正式版：**`rs-v6.1.0`**。镜像发布通道（原生支持 `linux/amd64` 与 `linux/arm64`）：
+- **正式版**（推送标签 `rs-v6.<minor>.<patch>`，如 `rs-v6.1.0`）：`finalpi/wechat2tg:rs-v6.1.0`、`finalpi/wechat2tg:rs-v6`、`finalpi/wechat2tg:rs-latest`、`finalpi/wechat2tg:latest`（自动创建 GitHub Release）
 - **开发预览版**（推送标签 `rs-v6.<minor>.<patch>-dev.<n>`，如 `rs-v6.0.1-dev.1`）：`finalpi/wechat2tg:rs-v6.0.1-dev.1`、`finalpi/wechat2tg:rs-v6-dev`、`finalpi/wechat2tg:rs-dev`（自动创建 GitHub Pre-release）
 
 推荐搭配服务端：**`finalpi/wx2tg-server:v6-latest`**（`v6.0.44+`）。交流群：[Telegram 用户群](https://t.me/+AD02MEZa-og3ZGY1)。
