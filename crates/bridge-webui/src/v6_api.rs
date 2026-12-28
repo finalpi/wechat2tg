@@ -13,7 +13,7 @@ pub mod ai_context;
 mod auth;
 mod config;
 mod contacts;
-mod forward;
+pub mod forward;
 mod groups;
 pub(crate) mod h5_sandbox;
 mod media;

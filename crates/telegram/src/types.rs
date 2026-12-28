@@ -148,6 +148,34 @@ pub struct TgMessageEntity {
     pub custom_emoji_id: Option<String>,
 }
 
+/// Telegram Bot API 7.0+ `MessageOrigin` union on forwarded messages.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TgMessageOrigin {
+    User {
+        date: i64,
+        sender_user: TgUser,
+    },
+    HiddenUser {
+        date: i64,
+        sender_user_name: String,
+    },
+    Chat {
+        date: i64,
+        sender_chat: TgChat,
+        #[serde(default)]
+        author_signature: Option<String>,
+    },
+    Channel {
+        date: i64,
+        chat: TgChat,
+        #[serde(default)]
+        message_id: Option<i64>,
+        #[serde(default)]
+        author_signature: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TgMessage {
     #[serde(default)]
@@ -182,9 +210,143 @@ pub struct TgMessage {
     pub contact: Option<TgContact>,
     pub media_group_id: Option<String>,
     #[serde(default)]
+    pub forward_origin: Option<TgMessageOrigin>,
+    #[serde(default)]
+    pub forward_from: Option<TgUser>,
+    #[serde(default)]
+    pub forward_sender_name: Option<String>,
+    #[serde(default)]
+    pub forward_from_chat: Option<TgChat>,
+    #[serde(default)]
+    pub forward_from_message_id: Option<i64>,
+    #[serde(default)]
+    pub forward_date: Option<i64>,
+    #[serde(default)]
     pub reply_markup: Option<Value>,
     #[serde(default, deserialize_with = "parse_telegram_reply")]
     pub reply_to_message: Option<Box<TgMessage>>,
+}
+
+impl TgMessage {
+    /// Returns `true` if this Telegram message was forwarded from another chat/user/channel.
+    pub fn is_forwarded(&self) -> bool {
+        self.forward_origin.is_some() || self.forward_date.is_some()
+    }
+
+    /// Returns the original `(chat_id, message_id)` when Telegram includes channel/chat provenance.
+    pub fn forward_origin_chat_and_msg(&self) -> Option<(i64, i64)> {
+        if let Some(TgMessageOrigin::Channel {
+            chat,
+            message_id: Some(mid),
+            ..
+        }) = self.forward_origin.as_ref()
+            && *mid > 0
+        {
+            return Some((chat.id, *mid));
+        }
+        if let (Some(chat), Some(mid)) = (
+            self.forward_from_chat.as_ref(),
+            self.forward_from_message_id.filter(|id| *id > 0),
+        ) {
+            return Some((chat.id, mid));
+        }
+        None
+    }
+
+    /// Returns the original sender user ID if the message was forwarded from a visible user/bot.
+    pub fn forward_origin_user_id(&self) -> Option<i64> {
+        if let Some(TgMessageOrigin::User { sender_user, .. }) = self.forward_origin.as_ref() {
+            return Some(sender_user.id);
+        }
+        self.forward_from.as_ref().map(|u| u.id)
+    }
+
+    /// Returns the original Unix timestamp of the forwarded message, if present.
+    pub fn forward_origin_date(&self) -> Option<i64> {
+        match self.forward_origin.as_ref() {
+            Some(
+                TgMessageOrigin::User { date, .. }
+                | TgMessageOrigin::HiddenUser { date, .. }
+                | TgMessageOrigin::Chat { date, .. }
+                | TgMessageOrigin::Channel { date, .. },
+            ) => Some(*date),
+            None => self.forward_date,
+        }
+    }
+
+    /// Returns a readable sender name for the forwarded message origin.
+    pub fn forward_origin_sender_name(&self) -> Option<String> {
+        let format_user = |u: &TgUser| -> String {
+            let mut name = u.first_name.trim().to_string();
+            if let Some(last) = u.last_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !name.is_empty() {
+                    name.push(' ');
+                }
+                name.push_str(last);
+            }
+            if name.is_empty() {
+                u.username
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                name
+            }
+        };
+        match self.forward_origin.as_ref() {
+            Some(TgMessageOrigin::User { sender_user, .. }) => {
+                let n = format_user(sender_user);
+                (!n.is_empty()).then_some(n)
+            }
+            Some(TgMessageOrigin::HiddenUser {
+                sender_user_name, ..
+            }) => {
+                let n = sender_user_name.trim();
+                (!n.is_empty()).then(|| n.to_string())
+            }
+            Some(TgMessageOrigin::Chat {
+                sender_chat,
+                author_signature,
+                ..
+            }) => author_signature
+                .as_deref()
+                .or(sender_chat.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            Some(TgMessageOrigin::Channel {
+                chat,
+                author_signature,
+                ..
+            }) => author_signature
+                .as_deref()
+                .or(chat.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            None => self
+                .forward_sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    self.forward_from
+                        .as_ref()
+                        .map(format_user)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    self.forward_from_chat
+                        .as_ref()
+                        .and_then(|c| c.title.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                }),
+        }
+    }
 }
 
 fn parse_telegram_reply<'de,D: serde::Deserializer<'de>>(deserializer:D) -> Result<Option<Box<TgMessage>>,D::Error> {

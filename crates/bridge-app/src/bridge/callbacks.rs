@@ -35,6 +35,10 @@ impl Bridge {
             Box::pin(self.moment_action(&cb, op)).await;
             return;
         }
+        if let Some(op) = data.strip_prefix("tgfwd:") {
+            Box::pin(self.handle_tg_forward_callback(&cb, op)).await;
+            return;
+        }
         let msg = cb.message.as_ref();
         if data == "pc:cancel" {
             let en = self.runtime_cfg.read().await.language.starts_with("en");

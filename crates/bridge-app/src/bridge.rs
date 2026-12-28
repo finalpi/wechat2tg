@@ -47,6 +47,7 @@ mod helpers;
 mod lifecycle;
 mod outbox_delivery;
 mod slash_commands;
+mod tg_forward;
 pub(crate) mod tg_inbound;
 mod wechat_inbound;
 mod webui_auth;
@@ -123,6 +124,8 @@ pub struct Bridge {
     /// Bounded cache of recent spoiler-capable Telegram media `(chat_id, msg_id) -> (kind, file_id)`
     /// (`photo`/`video`/`animation`) so `RecallEdit` can apply native `has_spoiler: true` in-place.
     pub(crate) recall_media_cache: RecallMediaCache,
+    /// Pending Telegram native Forward batches awaiting debounce or confirmation card click.
+    pub(crate) tg_forwards: Arc<Mutex<tg_forward::TgForwardManager>>,
 }
 
 fn auto_archived_state_path() -> std::path::PathBuf {
@@ -232,6 +235,7 @@ impl Bridge {
             outbound_send_locks: Mutex::new(HashMap::new()),
             in_flight_wx_deliveries: Arc::new(std::sync::Mutex::new(HashMap::new())),
             recall_media_cache: std::sync::Mutex::new(VecDeque::new()),
+            tg_forwards: Arc::new(Mutex::new(tg_forward::TgForwardManager::default())),
         })
     }
 
@@ -298,6 +302,7 @@ impl Bridge {
             outbound_send_locks: Mutex::new(HashMap::new()),
             in_flight_wx_deliveries: Arc::clone(&self.in_flight_wx_deliveries),
             recall_media_cache: std::sync::Mutex::new(VecDeque::new()),
+            tg_forwards: Arc::clone(&self.tg_forwards),
         })
     }
 

@@ -28,11 +28,59 @@ pub(super) struct ForwardMessagesRequest {
 }
 
 /// Extracts the inner `<appmsg ...>...</appmsg>` element from a WeChat message XML string.
-pub(super) fn extract_appmsg_fragment(xml: &str) -> Option<String> {
+pub fn extract_appmsg_fragment(xml: &str) -> Option<String> {
     let start = xml.find("<appmsg")?;
     let end_rel = xml[start..].rfind("</appmsg>")?;
     let end = start + end_rel + "</appmsg>".len();
     Some(xml[start..end].to_string())
+}
+
+/// Builds a clean `AppMsg(type=6)` XML payload reusing a WeChat `@cdn_...` `<attachid>`
+/// (without `<overwrite_newmsgid>` / `<fileuploadtoken>` which cause WeChat `ret=-2`).
+/// Allows zero-upload instant forwarding of recent WeChat files.
+pub fn build_clean_file_forward_xml(
+    title: &str,
+    total_len: u64,
+    attach_id: &str,
+    file_ext: &str,
+) -> Option<String> {
+    let att = attach_id.trim();
+    if !att.starts_with("@cdn_") || total_len == 0 {
+        return None;
+    }
+    let esc = bridge_core::escape_html;
+    let safe_title = if title.trim().is_empty() {
+        "file"
+    } else {
+        title.trim()
+    };
+    let ext = if !file_ext.trim().is_empty() {
+        file_ext.trim()
+    } else {
+        safe_title.rsplit_once('.').map(|(_, e)| e).unwrap_or("")
+    };
+    Some(format!(
+        "<appmsg appid='wxeb7ec651dd0aefa9' sdkver=''><title>{}</title><des></des><action></action><type>6</type><content></content><url></url><lowurl></lowurl><appattach><totallen>{}</totallen><attachid>{}</attachid><fileext>{}</fileext></appattach><extinfo></extinfo></appmsg>",
+        esc(safe_title),
+        total_len,
+        esc(att),
+        esc(ext),
+    ))
+}
+
+/// Extracts a reusable `@cdn_...` file attachid from a parsed `AppMsg`, synthesizing
+/// `@cdn_<cdn_attach_url>_<aes_key>_1` when `<attachid>` is omitted.
+pub fn extract_reusable_file_attach_id(app: &bridge_core::ParsedAppMsg) -> Option<String> {
+    let att = app.attach_id.trim();
+    if att.starts_with("@cdn_") {
+        return Some(att.to_string());
+    }
+    let url = app.cdn_attach_url.trim();
+    let key = app.aes_key.trim();
+    if !url.is_empty() && !key.is_empty() {
+        return Some(format!("@cdn_{url}_{key}_1"));
+    }
+    None
 }
 
 /// Extracts the inner `<recordinfo ...>...</recordinfo>` XML from a `chat_histroy` message.
@@ -51,15 +99,15 @@ fn extract_recordinfo_xml(xml: &str) -> Option<String> {
 }
 
 /// Safely escapes `]]>` sequences so content can be embedded inside `<![CDATA[...]]>`.
-fn escape_cdata(raw: &str) -> String {
+pub fn escape_cdata(raw: &str) -> String {
     raw.replace("]]>", "]]]]><![CDATA[>")
 }
 
-fn md5_hex(bytes: &[u8]) -> String {
+pub fn md5_hex(bytes: &[u8]) -> String {
     format!("{:x}", <Md5 as md5::Digest>::digest(bytes))
 }
 
-fn format_record_time(ts: i64) -> String {
+pub fn format_record_time(ts: i64) -> String {
     let dt = Local
         .timestamp_opt(ts.max(0), 0)
         .single()
@@ -200,9 +248,9 @@ async fn resolve_merged_title(
     }
 }
 
-struct PreparedRecordItem {
-    xml: String,
-    summary_line: String,
+pub struct PreparedRecordItem {
+    pub xml: String,
+    pub summary_line: String,
 }
 
 /// Converts a single `InboxMessage` into a WeChat `<dataitem>` XML snippet for a `type=19`
@@ -670,7 +718,7 @@ fn build_fallback_text(msg: &InboxMessage, details: &Value, en: bool) -> String 
     }
 }
 
-fn assemble_merged_appmsg(title: &str, items: &[PreparedRecordItem]) -> String {
+pub fn assemble_merged_appmsg(title: &str, items: &[PreparedRecordItem]) -> String {
     let esc = bridge_core::escape_html;
     let desc: String = items
         .iter()
@@ -823,11 +871,14 @@ enum PreparedSingleForward {
         att_id: Option<String>,
     },
     File {
-        bytes: Vec<u8>,
+        bytes: Option<Vec<u8>>,
+        source_msg: Option<InboxMessage>,
         name: String,
         mime: String,
+        size: u64,
         msg_type: &'static str,
         att_id: Option<String>,
+        fast_cdn_xml: Option<String>,
     },
     Video {
         bytes: Vec<u8>,
@@ -913,14 +964,58 @@ async fn prepare_single_forward(
             }
         }
         "file" | "audio" => {
+            // 1. Zero-upload fast-path for recent WeChat files with valid `@cdn_` attachid.
+            let fast_cdn = if is_recent_for_cdn_reuse(msg.timestamp)
+                && let Some(ref xml) = src_xml
+                && let Some(app) = bridge_core::parse_app_msg(xml)
+                && let Some(cdn_attach) = extract_reusable_file_attach_id(&app)
+            {
+                let title = if !app.title.trim().is_empty() {
+                    app.title.trim().to_string()
+                } else {
+                    details
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&msg.body)
+                        .trim()
+                        .to_string()
+                };
+                build_clean_file_forward_xml(&title, app.total_len, &cdn_attach, &app.file_ext)
+                    .map(|clean_xml| (title, app.total_len, clean_xml))
+            } else {
+                None
+            };
+            if let Some((name, size, clean_xml)) = fast_cdn {
+                let (_, ext) = detect_mime_and_ext(&[], Some(&name));
+                let _ = ext;
+                let mime = details
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                return PreparedSingleForward::File {
+                    bytes: None,
+                    source_msg: Some(msg.clone()),
+                    name,
+                    mime,
+                    size,
+                    msg_type: if msg_type == "audio" { "audio" } else { "file" },
+                    att_id: msg.attachment_id.clone(),
+                    fast_cdn_xml: Some(clean_xml),
+                };
+            }
             if let Some((bytes, name, att_id)) = load_message_media_bytes(state, msg).await {
                 let (mime, _) = detect_mime_and_ext(&bytes, Some(&name));
+                let size = bytes.len() as u64;
                 return PreparedSingleForward::File {
-                    bytes,
+                    bytes: Some(bytes),
+                    source_msg: None,
                     name,
                     mime: mime.to_string(),
+                    size,
                     msg_type: if msg_type == "audio" { "audio" } else { "file" },
                     att_id,
+                    fast_cdn_xml: None,
                 };
             }
         }
@@ -1076,15 +1171,57 @@ async fn send_prepared_single(
         }
         PreparedSingleForward::File {
             bytes,
+            source_msg,
             name,
             mime,
+            size,
             msg_type,
             att_id,
+            fast_cdn_xml,
         } => {
-            let receipt = state
-                .wx
-                .send_file(&session.wxid, target_wxid, name, bytes.clone())
-                .await?;
+            let mut used_fast_cdn = false;
+            let receipt = if let Some(clean_xml) = fast_cdn_xml {
+                match state
+                    .wx
+                    .send_app_xml(&session.wxid, target_wxid, clean_xml, 6)
+                    .await
+                {
+                    Ok(r) => {
+                        used_fast_cdn = true;
+                        r
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "zero-upload file forward rejected; falling back to upload");
+                        if let Some(raw) = bytes {
+                            state
+                                .wx
+                                .send_file(&session.wxid, target_wxid, name, raw.clone())
+                                .await?
+                        } else if let Some(src) = source_msg
+                            && let Some((raw, _, _)) = load_message_media_bytes(state, src).await
+                        {
+                            state
+                                .wx
+                                .send_file(&session.wxid, target_wxid, name, raw)
+                                .await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            } else if let Some(raw) = bytes {
+                state
+                    .wx
+                    .send_file(&session.wxid, target_wxid, name, raw.clone())
+                    .await?
+            } else {
+                anyhow::bail!("missing file bytes for forward");
+            };
+            let wrapped = if used_fast_cdn {
+                fast_cdn_xml.as_deref().map(|x| format!("<msg>{x}</msg>"))
+            } else {
+                None
+            };
             persist_and_broadcast_forwarded(
                 state,
                 session,
@@ -1096,8 +1233,8 @@ async fn send_prepared_single(
                 att_id.clone(),
                 49,
                 6,
-                None,
-                Some(json!({ "title": name, "size": bytes.len(), "mime": mime })),
+                wrapped.as_deref(),
+                Some(json!({ "title": name, "size": size, "mime": mime })),
             )
             .await
         }

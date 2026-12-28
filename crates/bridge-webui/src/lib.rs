@@ -3,6 +3,10 @@ pub use v6_api::ai_context::{
     call_ai_chat_completion, extract_reply_suggestions, infer_ai_task_mode,
     infer_model_supports_vision, model_supports_vision,
 };
+pub use v6_api::forward::{
+    PreparedRecordItem, assemble_merged_appmsg, build_clean_file_forward_xml, escape_cdata,
+    extract_appmsg_fragment, extract_reusable_file_attach_id, format_record_time, md5_hex,
+};
 pub use v6_api::{
     CachedSticker, StickerRecordParams, cache_telegram_media, extract_source_xml,
     record_cached_sticker, record_cached_sticker_from_attachment, select_transcript,

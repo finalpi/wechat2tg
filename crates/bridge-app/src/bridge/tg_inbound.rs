@@ -1570,6 +1570,29 @@ impl Bridge {
             return;
         }
 
+        if is_owner
+            && msg.is_forwarded()
+            && !msg
+                .text
+                .as_deref()
+                .is_some_and(|t| t.trim().starts_with('/'))
+        {
+            self.enqueue_tg_forward(msg, binding, wxid, sender_id).await;
+            return;
+        }
+
+        self.dispatch_bound_telegram_message(msg, binding, wxid, sender_id, is_owner)
+            .await;
+    }
+
+    pub(super) async fn dispatch_bound_telegram_message(
+        self: &Arc<Self>,
+        msg: TgMessage,
+        binding: Binding,
+        wxid: String,
+        sender_id: i64,
+        is_owner: bool,
+    ) {
         // The media and its caption are two independent WeChat submissions.
         // Never consume the caption reservation during an MTProto media event.
         let part = crate::journal::part(&msg);
