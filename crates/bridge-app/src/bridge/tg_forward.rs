@@ -55,7 +55,8 @@ impl TgForwardManager {
 }
 
 /// Extracts `(sender_name, remaining_body)` when a Telegram message begins with our synthetic
-/// `<a href="https://wx.invalid">Sender</a>` prefix. Uses UTF-16 offsets per Telegram Bot API.
+/// `<a href="https://wx.invalid">Sender</a>` prefix (Telegram normalizes it to `https://wx.invalid/`).
+/// Uses UTF-16 offsets per Telegram Bot API.
 pub(crate) fn extract_wx_invalid_sender_prefix(
     text: &str,
     entities: Option<&[TgMessageEntity]>,
@@ -63,32 +64,89 @@ pub(crate) fn extract_wx_invalid_sender_prefix(
     let entities = entities?;
     let ent = entities.iter().find(|e| {
         e.kind == "text_link"
-            && e.offset == 0
+            && e.offset <= 4
             && e.length > 0
-            && e.url.as_deref() == Some("https://wx.invalid")
+            && e.url.as_deref().is_some_and(|u| {
+                let norm = u.trim().trim_end_matches('/');
+                norm.eq_ignore_ascii_case("https://wx.invalid")
+                    || norm.eq_ignore_ascii_case("http://wx.invalid")
+            })
     })?;
+    let target_start = ent.offset;
+    let target_end = ent.offset + ent.length;
     let mut utf16_pos = 0usize;
-    let mut split_byte = None;
+    let mut start_byte = (target_start == 0).then_some(0usize);
+    let mut end_byte = None;
     for (byte_idx, ch) in text.char_indices() {
-        if utf16_pos == ent.length {
-            split_byte = Some(byte_idx);
+        if utf16_pos == target_start && start_byte.is_none() {
+            start_byte = Some(byte_idx);
+        }
+        if utf16_pos == target_end {
+            end_byte = Some(byte_idx);
             break;
         }
         utf16_pos += ch.len_utf16();
     }
-    if utf16_pos == ent.length && split_byte.is_none() {
-        split_byte = Some(text.len());
+    if utf16_pos == target_end && end_byte.is_none() {
+        end_byte = Some(text.len());
     }
-    let end = split_byte?;
-    let sender = text[..end].trim();
+    let (start, end) = (start_byte?, end_byte?);
+    let sender = text[start..end].trim();
     if sender.is_empty() {
         return None;
     }
-    let rest = text[end..]
-        .trim_start_matches([':', '：', ' ', '\t'])
-        .trim_start_matches('\n')
-        .to_string();
+    // Strip the sender header line (including optional member badge/separator before the first newline).
+    let after = &text[end..];
+    let rest = if let Some(nl) = after.find('\n') {
+        let between = after[..nl].trim();
+        if between.is_empty() || between.starts_with('·') || between.starts_with(':') || between.starts_with('：') {
+            after[nl + 1..].to_string()
+        } else {
+            after.trim_start_matches([':', '：', ' ', '\t']).to_string()
+        }
+    } else {
+        after.trim_start_matches([':', '：', ' ', '\t']).to_string()
+    };
     Some((sender.to_string(), rest))
+}
+
+fn strip_leading_sender_line(text: &str, sender: &str) -> String {
+    let s = sender.trim();
+    if s.is_empty() {
+        return text.to_string();
+    }
+    if let Some((first, rest)) = text.split_once('\n') {
+        let first_clean = first.trim().trim_start_matches('👤').trim();
+        if first_clean == s
+            || first_clean.strip_prefix(s).is_some_and(|tail| {
+                let t = tail.trim();
+                t.is_empty() || t == ":" || t == "：" || t.starts_with('·')
+            })
+        {
+            return rest.to_string();
+        }
+    }
+    text.to_string()
+}
+
+fn derive_merged_title_from_senders(senders: &[String], en: bool) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for s in senders {
+        let t = s.trim();
+        if !t.is_empty() && !unique.contains(&t) {
+            unique.push(t);
+        }
+    }
+    match unique.as_slice() {
+        [] => if en { "Chat History".into() } else { "聊天记录".into() },
+        [a] => if en { format!("{a}'s Chat History") } else { format!("{a}的聊天记录") },
+        [a, b] => if en {
+            format!("Chat History for {a} and {b}")
+        } else {
+            format!("{a}和{b}的聊天记录")
+        },
+        _ => if en { "Group Chat History".into() } else { "群聊的聊天记录".into() },
+    }
 }
 
 fn unescape_xml_attr(raw: &str) -> String {
@@ -481,12 +539,27 @@ impl Bridge {
         }
     }
 
-    /// Tries to resolve a forwarded Telegram message back to its original WeChat `InboxMessage`
-    /// so we can reuse WeChat CDN credentials (zero upload) and restore authentic sender names.
-    async fn resolve_forwarded_wechat_inbox(
+    async fn resolve_self_nickname(&self, self_wxid: &str) -> String {
+        if let Ok(Some(sess)) = self.store.get_session().await
+            && !sess.nickname.trim().is_empty()
+        {
+            return sess.nickname;
+        }
+        if let Ok(Some(c)) = self.store.get_contact(self_wxid).await {
+            let dn = c.display_name();
+            if !dn.trim().is_empty() {
+                return dn.to_string();
+            }
+        }
+        self_wxid.to_string()
+    }
+
+    async fn resolve_forwarded_wechat_inbox_with_recent(
         &self,
         msg: &TgMessage,
         extracted_sender: Option<&str>,
+        clean_text: Option<&str>,
+        recent_cache: Option<&[InboxMessage]>,
     ) -> Option<InboxMessage> {
         // Tier 1: Exact `(chat_id, message_id)` link lookup when Telegram includes provenance.
         if let Some((orig_chat, orig_mid)) = msg.forward_origin_chat_and_msg()
@@ -499,23 +572,39 @@ impl Bridge {
             return Some(row);
         }
 
-        // Tier 2: Message was forwarded from our own bot in another bound group/topic.
-        if msg.forward_origin_user_id() != Some(self.bot_id) {
+        // Tier 2: Message was forwarded from our own bot OR from the owner (e.g. owner's own TG replies
+        // forwarded from another bound group).
+        let fwd_uid = msg.forward_origin_user_id();
+        let owner_id = self.owner_id();
+        let eligible_origin = fwd_uid == Some(self.bot_id)
+            || (owner_id > 0 && fwd_uid == Some(owner_id))
+            || matches!(
+                msg.forward_origin.as_ref(),
+                Some(telegram::TgMessageOrigin::HiddenUser { .. })
+            );
+        if !eligible_origin {
             return None;
         }
         let fwd_ts = msg.forward_origin_date().unwrap_or(0);
         if fwd_ts <= 0 {
             return None;
         }
-        let latest = self.store.latest_inbox_id().await.ok()?;
-        if latest <= 0 {
-            return None;
-        }
-        let recent = self
-            .store
-            .list_inbox_after(latest.saturating_sub(300), 300)
-            .await
-            .ok()?;
+
+        let owned_recent;
+        let recent: &[InboxMessage] = if let Some(slice) = recent_cache {
+            slice
+        } else {
+            let latest = self.store.latest_inbox_id().await.ok()?;
+            if latest <= 0 {
+                return None;
+            }
+            owned_recent = self
+                .store
+                .list_inbox_after(latest.saturating_sub(300), 300)
+                .await
+                .ok()?;
+            &owned_recent
+        };
 
         // 2a. Document -> match recent `file` inbox row by filename + timestamp proximity.
         if let Some(doc) = msg.document.as_ref()
@@ -586,22 +675,49 @@ impl Bridge {
             }
         }
 
-        // 2d. Text -> check if it matches a recent `chat_histroy` rendered card.
-        if let Some(text) = msg.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // 2d. Text -> check `chat_histroy` first, then exact `text` / `quote` body match
+        // (recovers authentic WeChat sender even when `sender_streak` hid the prefix!).
+        if let Some(text) = clean_text
+            .or(msg.text.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if fwd_uid == Some(self.bot_id) {
+                for row in recent.iter().rev() {
+                    if !matches!(
+                        row.msg_type.as_deref(),
+                        Some("chat_histroy" | "chat_history")
+                    ) {
+                        continue;
+                    }
+                    if (row.timestamp - fwd_ts).abs() > 180 {
+                        continue;
+                    }
+                    let title = row.body.trim();
+                    if (!title.is_empty() && text.contains(title))
+                        || text.contains("聊天记录")
+                        || text.contains("Chat History")
+                    {
+                        return Some(row.clone());
+                    }
+                }
+            }
             for row in recent.iter().rev() {
-                if !matches!(
-                    row.msg_type.as_deref(),
-                    Some("chat_histroy" | "chat_history")
-                ) {
+                if !matches!(row.msg_type.as_deref(), Some("text" | "quote") | None) {
                     continue;
                 }
                 if (row.timestamp - fwd_ts).abs() > 180 {
                     continue;
                 }
-                let title = row.body.trim();
-                if (!title.is_empty() && text.contains(title))
-                    || text.contains("聊天记录")
-                    || text.contains("Chat History")
+                let rb = row.body.trim();
+                if rb.is_empty() {
+                    continue;
+                }
+                if rb == text
+                    || row
+                        .sender_name
+                        .as_deref()
+                        .is_some_and(|sn| strip_leading_sender_line(text, sn).trim() == rb)
                 {
                     return Some(row.clone());
                 }
@@ -609,6 +725,17 @@ impl Bridge {
         }
 
         None
+    }
+
+    /// Tries to resolve a forwarded Telegram message back to its original WeChat `InboxMessage`
+    /// so we can reuse WeChat CDN credentials (zero upload) and restore authentic sender names.
+    async fn resolve_forwarded_wechat_inbox(
+        &self,
+        msg: &TgMessage,
+        extracted_sender: Option<&str>,
+    ) -> Option<InboxMessage> {
+        self.resolve_forwarded_wechat_inbox_with_recent(msg, extracted_sender, None, None)
+            .await
     }
 
     async fn deliver_single_forwarded_tg_message(
@@ -709,23 +836,21 @@ impl Bridge {
             }
         }
 
-        // Default: strip synthetic `https://wx.invalid` sender prefix on bot-forwarded text/caption
+        // Default: strip synthetic `https://wx.invalid` sender prefix on forwarded text/caption
         // before handing to the standard Telegram -> WeChat delivery path.
         let mut clean_msg = msg;
-        if clean_msg.forward_origin_user_id() == Some(self.bot_id) {
-            if let Some(ref t) = clean_msg.text
-                && let Some((_, rest)) =
-                    extract_wx_invalid_sender_prefix(t, clean_msg.entities.as_deref())
-                && !rest.is_empty()
-            {
-                clean_msg.text = Some(rest);
-            }
-            if let Some(ref c) = clean_msg.caption
-                && let Some((_, rest)) =
-                    extract_wx_invalid_sender_prefix(c, clean_msg.caption_entities.as_deref())
-            {
-                clean_msg.caption = (!rest.is_empty()).then_some(rest);
-            }
+        if let Some(ref t) = clean_msg.text
+            && let Some((_, rest)) =
+                extract_wx_invalid_sender_prefix(t, clean_msg.entities.as_deref())
+            && !rest.is_empty()
+        {
+            clean_msg.text = Some(rest);
+        }
+        if let Some(ref c) = clean_msg.caption
+            && let Some((_, rest)) =
+                extract_wx_invalid_sender_prefix(c, clean_msg.caption_entities.as_deref())
+        {
+            clean_msg.caption = (!rest.is_empty()).then_some(rest);
         }
         self.dispatch_bound_telegram_message(clean_msg, binding, wxid, true)
             .await;
@@ -736,21 +861,81 @@ impl Bridge {
         batch: &PendingForwardBatch,
         en: bool,
     ) -> Result<usize> {
+        let self_name = self.resolve_self_nickname(&batch.wxid).await;
+        let latest = self.store.latest_inbox_id().await.unwrap_or(0);
+        let recent_cache = if latest > 0 {
+            self.store
+                .list_inbox_after(latest.saturating_sub(300), 300)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let mut items = Vec::with_capacity(batch.messages.len());
+        let mut matched_convs: Vec<String> = Vec::new();
+        let mut resolved_senders: Vec<String> = Vec::new();
+        let mut last_bot_sender: Option<String> = None;
+
         for (idx, msg) in batch.messages.iter().enumerate() {
-            let mut built = self
-                .build_tg_record_dataitems(&batch.wxid, msg, idx, en)
+            let (mut built, sender_used, matched_conv) = self
+                .build_tg_record_dataitems(
+                    &batch.wxid,
+                    &self_name,
+                    msg,
+                    idx,
+                    en,
+                    &recent_cache,
+                    last_bot_sender.as_deref(),
+                )
                 .await;
+            if msg.forward_origin_user_id() == Some(self.bot_id) && !sender_used.is_empty() {
+                last_bot_sender = Some(sender_used.clone());
+            } else if msg.forward_origin_user_id() != Some(self.bot_id) {
+                last_bot_sender = None;
+            }
+            if !sender_used.is_empty() {
+                resolved_senders.push(sender_used);
+            }
+            if let Some(conv) = matched_conv {
+                matched_convs.push(conv);
+            }
             items.append(&mut built);
         }
         if items.is_empty() {
             anyhow::bail!("no forwardable items in batch");
         }
-        let title = if en {
-            "Chat History".to_string()
+
+        let title = if let Some(first_conv) = matched_convs.first()
+            && matched_convs.iter().all(|c| c == first_conv)
+        {
+            if first_conv.ends_with("@chatroom") || first_conv.ends_with("@im.chatroom") {
+                if en {
+                    "Group Chat History".to_string()
+                } else {
+                    "群聊的聊天记录".to_string()
+                }
+            } else {
+                let peer_name = if let Ok(Some(c)) = self.store.get_contact(first_conv).await {
+                    let dn = c.display_name();
+                    if !dn.trim().is_empty() {
+                        dn.to_string()
+                    } else {
+                        first_conv.clone()
+                    }
+                } else {
+                    first_conv.clone()
+                };
+                if en {
+                    format!("Chat History for {self_name} and {peer_name}")
+                } else {
+                    format!("{self_name}和{peer_name}的聊天记录")
+                }
+            }
         } else {
-            "聊天记录".to_string()
+            derive_merged_title_from_senders(&resolved_senders, en)
         };
+
         let appmsg = assemble_merged_appmsg(&title, &items);
 
         self.unarchive_if_needed(&batch.binding).await;
@@ -775,51 +960,67 @@ impl Bridge {
         Ok(batch.messages.len())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn build_tg_record_dataitems(
         &self,
         wxid: &str,
+        self_name: &str,
         msg: &TgMessage,
         idx: usize,
         en: bool,
-    ) -> Vec<PreparedRecordItem> {
+        recent_cache: &[InboxMessage],
+        last_bot_sender: Option<&str>,
+    ) -> (Vec<PreparedRecordItem>, String, Option<String>) {
         let esc = escape_html;
-        let from_our_bot = msg.forward_origin_user_id() == Some(self.bot_id);
-        let extracted_text = if from_our_bot {
-            msg.text
-                .as_deref()
-                .and_then(|t| extract_wx_invalid_sender_prefix(t, msg.entities.as_deref()))
-        } else {
-            None
-        };
-        let extracted_caption = if from_our_bot {
-            msg.caption
-                .as_deref()
-                .and_then(|c| extract_wx_invalid_sender_prefix(c, msg.caption_entities.as_deref()))
-        } else {
-            None
-        };
+        let fwd_uid = msg.forward_origin_user_id();
+        let from_our_bot = fwd_uid == Some(self.bot_id);
+        let from_owner = self.owner_id() > 0 && fwd_uid == Some(self.owner_id());
+        let extracted_text = msg
+            .text
+            .as_deref()
+            .and_then(|t| extract_wx_invalid_sender_prefix(t, msg.entities.as_deref()));
+        let extracted_caption = msg
+            .caption
+            .as_deref()
+            .and_then(|c| extract_wx_invalid_sender_prefix(c, msg.caption_entities.as_deref()));
         let extracted_sender = extracted_text
             .as_ref()
             .or(extracted_caption.as_ref())
             .map(|(s, _)| s.as_str());
+        let clean_text_hint = extracted_text
+            .as_ref()
+            .map(|(_, rest)| rest.as_str())
+            .or(msg.text.as_deref());
 
         let matched_inbox = self
-            .resolve_forwarded_wechat_inbox(msg, extracted_sender)
+            .resolve_forwarded_wechat_inbox_with_recent(
+                msg,
+                extracted_sender,
+                clean_text_hint,
+                Some(recent_cache),
+            )
             .await;
+        let matched_conv = matched_inbox.as_ref().map(|r| r.wxid.clone());
 
         let sender = extracted_sender
             .map(str::to_string)
             .or_else(|| {
-                matched_inbox
-                    .as_ref()
-                    .and_then(|r| r.sender_name.clone())
-                    .filter(|s| !s.trim().is_empty())
+                matched_inbox.as_ref().and_then(|r| {
+                    if r.direction == "outgoing" {
+                        Some(self_name.to_string())
+                    } else {
+                        r.sender_name
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                    }
+                })
             })
+            .or_else(|| from_owner.then(|| self_name.to_string()))
             .or_else(|| {
-                if !from_our_bot {
-                    msg.forward_origin_sender_name()
+                if from_our_bot {
+                    last_bot_sender.map(str::to_string)
                 } else {
-                    None
+                    msg.forward_origin_sender_name()
                 }
             })
             .unwrap_or_else(|| if en { "User".into() } else { "好友".into() });
@@ -891,7 +1092,7 @@ impl Bridge {
                                 if en { "[Image]" } else { "[图片]" }
                             ),
                         });
-                        return out;
+                        return (out, sender, matched_conv);
                     }
                 }
                 "file" if recent && msg.document.is_some() => {
@@ -927,7 +1128,7 @@ impl Bridge {
                                 if en { "[File]" } else { "[文件]" }
                             ),
                         });
-                        return out;
+                        return (out, sender, matched_conv);
                     }
                 }
                 "video" if recent && msg.video.is_some() => {
@@ -970,7 +1171,7 @@ impl Bridge {
                                 if en { "[Video]" } else { "[视频]" }
                             ),
                         });
-                        return out;
+                        return (out, sender, matched_conv);
                     }
                 }
                 "chat_histroy" | "chat_history" => {
@@ -996,7 +1197,7 @@ impl Bridge {
                                 if en { "[Chat History]" } else { "[聊天记录]" }
                             ),
                         });
-                        return out;
+                        return (out, sender, matched_conv);
                     }
                 }
                 _ => {}
@@ -1148,16 +1349,20 @@ impl Bridge {
             handled_media = true;
         }
 
-        // Emit text body or media caption if present.
+        // Emit text body or media caption if present (stripping any leftover sender header line).
         let clean_text = if let Some((_, rest)) = extracted_text {
             Some(rest)
         } else {
-            msg.text.clone()
+            msg.text
+                .as_deref()
+                .map(|t| strip_leading_sender_line(t, &sender))
         };
         let clean_caption = if let Some((_, rest)) = extracted_caption {
             Some(rest)
         } else {
-            msg.caption.clone()
+            msg.caption
+                .as_deref()
+                .map(|c| strip_leading_sender_line(c, &sender))
         };
         let text_to_emit = if handled_media {
             clean_caption.filter(|s| !s.trim().is_empty())
@@ -1210,7 +1415,7 @@ impl Bridge {
             }
         }
 
-        out
+        (out, sender, matched_conv)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1297,11 +1502,23 @@ mod tests {
             offset: 0,
             // 张 (1) + 三 (1) + 🎉 (2 UTF-16 code units) = 4
             length: 4,
-            url: Some("https://wx.invalid".into()),
+            url: Some("https://wx.invalid/".into()),
             custom_emoji_id: None,
         }];
         let res = extract_wx_invalid_sender_prefix(text, Some(&entities));
         assert_eq!(res, Some(("张三🎉".into(), "你好世界".into())));
+
+        let plain = strip_leading_sender_line("熊子涵\n你太吊了 膜拜", "熊子涵");
+        assert_eq!(plain, "你太吊了 膜拜");
+
+        assert_eq!(
+            derive_merged_title_from_senders(&["我".into(), "熊子涵".into()], false),
+            "我和熊子涵的聊天记录"
+        );
+        assert_eq!(
+            derive_merged_title_from_senders(&["A".into(), "B".into(), "C".into()], false),
+            "群聊的聊天记录"
+        );
     }
 
     #[test]
