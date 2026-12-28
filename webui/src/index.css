@@ -262,6 +262,35 @@
     @apply flex min-w-0 flex-1 flex-col gap-1;
   }
 
+  /* Multi-select mode: unified left checkbox rail aligned across incoming & outgoing bursts */
+  .wx-chat-timeline[data-select-mode="true"] {
+    padding-left: calc(1rem + 34px);
+  }
+  @media (min-width: 768px) {
+    .wx-chat-timeline[data-select-mode="true"] {
+      padding-left: calc(1.5rem + 34px);
+    }
+  }
+  .wx-select-row {
+    position: relative;
+  }
+  .wx-select-check {
+    position: absolute;
+    top: 50%;
+    left: -32px;
+    transform: translateY(-50%);
+  }
+  /* When an avatar rail sits to the left of the message column (32px rail + 10px gap = 42px),
+     shift the checkbox past the avatar so every row's checkbox aligns in one straight vertical column. */
+  .chat-message-group:not([data-outgoing="true"]):has(> .chat-avatar-rail) .wx-select-check,
+  [data-layout-message="stream"] .chat-message-group:has(> .chat-avatar-rail) .wx-select-check {
+    left: -74px;
+  }
+  [data-layout-avatar-vis="none"] .chat-message-group .wx-select-check,
+  [data-layout-message="stream"][data-layout-avatar-vis="incoming"] .chat-message-group[data-outgoing="true"] .wx-select-check {
+    left: -32px;
+  }
+
   .chat-bubble {
     overflow-wrap: anywhere;
     box-shadow: 0 1px 1.5px rgb(0 0 0 / 4%);

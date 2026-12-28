@@ -919,7 +919,7 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
     {loading ? <div className="flex flex-1 items-center justify-center"><Spinner /></div> : !rows.length ? <Placeholder title={query ? t('未找到消息', 'No messages found') : t('暂无消息', 'No messages yet')} detail={t('此处显示已保存的消息记录。', 'Saved message history appears here.')} /> : (
       <MessageScrollerProvider key={`${contact.wxId}:${query}:${reload}`} defaultScrollPosition="end" autoScroll={!located && visible}>
         <MessageScroller className="wx-chat-enter flex-1 bg-transparent">
-          <MessageScrollerViewport ref={messageViewport} onReachStart={more} className="wx-scroll" aria-label={t('消息记录', 'Message history')}><MessageScrollerContent className={cn('wx-chat-timeline w-full gap-5 px-4 pb-4 md:px-6 md:pb-5', headerStyle === 'floating' ? 'pt-16' : 'pt-4')}>
+          <MessageScrollerViewport ref={messageViewport} onReachStart={more} className="wx-scroll" aria-label={t('消息记录', 'Message history')}><MessageScrollerContent data-select-mode={selectMode ? 'true' : undefined} className={cn('wx-chat-timeline w-full gap-5 px-4 pb-4 md:px-6 md:pb-5', headerStyle === 'floating' ? 'pt-16' : 'pt-4')}>
             {hasMore && <MessageScrollerItem messageId="load-older" className="[overflow-anchor:none]"><div className="flex justify-center"><Button variant="ghost" size="sm" className="h-7 rounded-full text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner className="size-3" />} {moreBusy ? t('正在加载更早消息…', 'Loading older messages…') : t('查看更早消息', 'Load older messages')}</Button></div></MessageScrollerItem>}
             {messageGroups.map((group,groupIndex)=>{
               const first = group.messages[0]
@@ -1162,7 +1162,7 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
               return <MessageScrollerItem key={row.id} messageId={String(row.id)}>
                 <div
                   className={cn(
-                    selectMode && 'flex items-center gap-2 rounded-[12px] px-1.5 py-0.5 transition-colors',
+                    selectMode && 'wx-select-row rounded-[12px] py-0.5 transition-colors',
                     selectMode && canSelectRow && 'cursor-pointer hover:bg-foreground/[0.03]',
                     isRowSelected && 'bg-primary/8',
                   )}
@@ -1183,18 +1183,18 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
                         if (canSelectRow) toggleSelectMessage(row.id)
                       }}
                       className={cn(
-                        'flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-colors',
+                        'wx-select-check flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full border transition-all duration-150',
                         !canSelectRow
                           ? 'cursor-not-allowed border-border/50 opacity-30'
                           : isRowSelected
-                            ? 'border-primary bg-primary text-primary-foreground'
-                            : 'border-muted-foreground/45 bg-background/80 hover:border-primary/70',
+                            ? 'border-primary bg-primary text-primary-foreground shadow-xs'
+                            : 'border-muted-foreground/45 bg-card/85 hover:border-primary/70',
                       )}
                     >
                       {isRowSelected && <Check className="size-3" />}
                     </button>
                   )}
-                  <div className={cn('min-w-0 flex-1', selectMode && 'pointer-events-none')}>
+                  <div className={cn('min-w-0', selectMode && 'pointer-events-none')}>
                 <ChatMessageCard
                   outgoing={outgoing}
                   publication={!outgoing && publication}
@@ -1294,45 +1294,73 @@ function Conversation({token, contact, knownContacts, online, telegramEnabled, d
       onAuthError={onAuthError}
     />
     {selectMode ? (
-      <div className="wx-popover-surface shrink-0 border-t border-border/80 bg-card/95 px-4 py-3">
-        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label={t('退出多选', 'Cancel selection')}
-              onClick={() => {setSelectMode(false); setSelectedIds(new Set())}}
-              className="size-8 rounded-full"
-            >
-              <X className="size-4" />
-            </Button>
-            <span className="text-xs font-medium text-foreground">
-              {t('已选择 {n} 条消息（最多 50 条）', '{n} selected (max 50)', {n: selectedMessages.length})}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={selectedMessages.length === 0}
-              onClick={() => setForwardDialog({messages: selectedMessages, mode: 'single'})}
-              className="rounded-lg text-xs"
-            >
-              <Forward className="size-3.5" />
-              {t('逐条转发', 'Forward One by One')}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={selectedMessages.length === 0}
-              onClick={() => setForwardDialog({messages: selectedMessages, mode: 'merged'})}
-              className="rounded-lg text-xs"
-            >
-              <Layers className="size-3.5" />
-              {t('合并转发', 'Merge & Forward')}
-            </Button>
+      <div className="wx-composer-shell relative shrink-0 px-3 pt-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-5">
+        <div className="wx-composer-inner mx-auto w-full">
+          <div
+            className={cn(
+              'wx-pop-in flex items-center justify-between gap-2.5',
+              composerStyle === 'bar' || composerStyle === 'panel'
+                ? 'wx-composer-bar min-h-[52px] px-3.5 py-2 md:px-5'
+                : 'wx-composer-capsule mx-auto min-h-[48px] max-w-[640px] rounded-[24px] border border-border/80 bg-card/95 px-2.5 py-1.5 shadow-sm',
+            )}
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t('退出多选', 'Cancel selection')}
+                title={t('退出多选 (Esc)', 'Cancel selection (Esc)')}
+                onClick={() => {setSelectMode(false); setSelectedIds(new Set())}}
+                className="size-8 shrink-0 rounded-full text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground"
+              >
+                <X className="size-4" />
+              </Button>
+              <span className="inline-flex items-center gap-1.5 truncate text-[13px] font-medium tabular-nums text-foreground">
+                <span>{t('已选 {n} 条', '{n} selected', {n: selectedMessages.length})}</span>
+                {selectedMessages.length >= 45 && (
+                  <span className="text-[11px] font-normal text-muted-foreground">/ 50</span>
+                )}
+              </span>
+              {selectedMessages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="ml-0.5 hidden cursor-pointer rounded-full px-2 py-0.5 text-[11.5px] text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground sm:inline-flex"
+                >
+                  {t('清空', 'Clear')}
+                </button>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={selectedMessages.length === 0}
+                onClick={() => setForwardDialog({messages: selectedMessages, mode: 'single'})}
+                className={cn(
+                  'h-8 gap-1.5 px-3 text-xs',
+                  composerStyle === 'bar' || composerStyle === 'panel' ? 'rounded-[10px]' : 'rounded-full',
+                )}
+              >
+                <Forward className="size-3.5" />
+                <span>{t('逐条转发', 'One by One')}</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={selectedMessages.length === 0}
+                onClick={() => setForwardDialog({messages: selectedMessages, mode: 'merged'})}
+                className={cn(
+                  'h-8 gap-1.5 px-3.5 text-xs shadow-xs',
+                  composerStyle === 'bar' || composerStyle === 'panel' ? 'rounded-[10px]' : 'rounded-full',
+                )}
+              >
+                <Layers className="size-3.5" />
+                <span>{t('合并转发', 'Merge & Forward')}</span>
+              </Button>
+            </div>
           </div>
         </div>
       </div>
