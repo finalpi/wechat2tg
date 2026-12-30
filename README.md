@@ -2,7 +2,7 @@
 
 [中文](README_zh.md) | English
 
-A self-hosted bridge for sending and receiving WeChat messages through Telegram.
+A self-hosted full-featured WeChat client & Telegram bridge in Rust — supporting a standalone WebUI (no Telegram required), Telegram bidirectional sync, MCP Server, AI assistant, and Webhook/script automations.
 
 ## Warnings
 
@@ -17,13 +17,11 @@ A self-hosted bridge for sending and receiving WeChat messages through Telegram.
 
 | Requirement | What it is for |
 |---|---|
-| A Telegram bot and its `BOT_TOKEN` | Create the bot with [@BotFather](https://t.me/BotFather). The token authenticates the bot. |
-| Telegram `API_ID` and `API_HASH` | Create an application at [my.telegram.org](https://my.telegram.org/). Both `API_ID`/`API_HASH` and `TG_API_ID`/`TG_API_HASH` are accepted. These credentials identify the application, not a personal login session. |
-| A personal Telegram account | The `/login` flow signs in to this account via MTProto if no usable session exists. Used for creating groups, adding the bot, organizing chat folders, auto-archiving, and Forum Topics. |
-| A WeChat account and your main device | Keep the WeChat client available to scan or confirm login after Telegram sign-in. `DEVICE_TYPE` (`WX_DEVICE_TYPE`) selects the server protocol and is independent of your main device. |
+| A WeChat account and your main device | Scan or confirm WeChat login directly from WebUI or Telegram `/login`. `DEVICE_TYPE` (`WX_DEVICE_TYPE`) selects the server protocol and is independent of your main device. |
 | A host with Docker Compose v2 (or Rust 1.85+ & Node.js 22+ for local dev) | Standard stack includes `wechat2tg-rs`, `wx2tg-server`, and Redis. `BASE_API` (`WX_SERVER_URL`) points to the WeChat service API. |
+| *(Optional)* Telegram bot `BOT_TOKEN`, `API_ID`, `API_HASH`, and personal Telegram account | **Only needed if you want Telegram bridging.** You can leave Telegram unconfigured to run **WebUI, MCP Server, AI assistant, and Webhook automations standalone**, or connect/disconnect Telegram anytime inside WebUI. When enabled, `BOT_TOKEN` (from [@BotFather](https://t.me/BotFather)) + `API_ID`/`API_HASH` (from [my.telegram.org](https://my.telegram.org/)) + MTProto sign-in handle group creation, folders, auto-archiving, and Forum Topics. |
 
-**Login order:** configure the bot → send `/login` in its private chat → complete Telegram user sign-in if prompted → scan or confirm the WeChat login. A Telegram verification code prompt does not mean `BOT_TOKEN` or `API_ID`/`API_HASH` is wrong. Large-file transfers (>20 MiB / >50 MiB, up to 2 GiB) use the bot's own MTProto session, not your personal account.
+**Login order:** open WebUI (`http://<host>:17863`) to sign in to WeChat directly (and optionally connect Telegram), **or** configure the Telegram bot → send `/login` in its private chat → complete Telegram user sign-in if prompted → scan or confirm WeChat login. Large-file transfers (>20 MiB / >50 MiB, up to 2 GiB) use the bot's own MTProto session, not your personal account.
 
 Current stable release: **`rs-v6.1.0`**. Image channels (`linux/amd64` & `linux/arm64`):
 - **Stable release** (Git tag `rs-v6.<minor>.<patch>`, e.g. `rs-v6.1.0`): `finalpi/wechat2tg:rs-v6.1.0`, `finalpi/wechat2tg:rs-v6`, `finalpi/wechat2tg:rs-latest`, `finalpi/wechat2tg:latest` (+ GitHub Release)
@@ -41,14 +39,14 @@ If you cannot sign in, please submit a [WeChat login compatibility report](https
 
 ### Main features
 
-1. Receive and send messages across WeChat personal chats, group chats, official accounts, and enterprise WeChat (WeCom)
-2. Flexible chat/group blocking and full `/blacklist` management (add, search, edit, remove)
-3. Multiple Telegram routing modes: standalone groups (default), official-account-only Forum Topics, or full Forum Topics (unified or split by category) with per-chat `/fold` & `/popout`
-4. 7-day automatic chat archiving with automatic unarchiving when a chat becomes active again
-5. AI reply suggestions (`/ai`) based on recent WeChat chat context
-6. Built-in WeChat-style WebUI & PWA (plus Telegram Mini App support), live SSE updates, browser notifications, contact/group management, message-template live preview, and hot-reloaded settings
-7. Eleven enhanced MCP tools (`/mcp`) with pagination, compact output, structured mentions, and token management
-8. Scoped Open API (`/api/open/*`), embedded QuickJS automation scripts (`rquickjs`), and optional MQTT offline alerts
+1. **Works with or without Telegram**: run as a standalone self-hosted WeChat WebUI + MCP + Automation server, or enable full bidirectional Telegram bridging simultaneously
+2. Receive and send messages across WeChat personal chats, group chats, official accounts, and enterprise WeChat (WeCom), including single, multi-select, and merged/nested chat-history forwarding on both WebUI and Telegram
+3. Built-in modern WebUI & PWA (plus Telegram Mini App support): pluggable theme & layout plugins, drag-and-drop file upload with progress bars, built-in `/ai` & slash commands, SSE live updates, collapsible official-account inbox, right-click chat management, and hot-reloaded settings
+4. Multiple Telegram routing modes: standalone groups (default), official-account-only Forum Topics, or full Forum Topics (unified or split by category) with per-chat `/fold` & `/popout` and 7-day auto-archive/unarchive
+5. Flexible chat/group blocking and full `/blacklist` management (add, search, edit, remove)
+6. Context-aware multimodal AI assistant (`/ai`) supporting text, images (when model supports vision), and document attachments across both WebUI and Telegram
+7. Eleven enhanced MCP tools (`/mcp`) with pagination, compact output, structured mentions, and separate read/write token management
+8. Scoped Open API (`/api/open/*`), embedded QuickJS automation scripts (`rquickjs`) with visual Webhook live-preview builder, and optional MQTT offline alerts
 
 ### Supported message types
 
@@ -78,6 +76,7 @@ If you cannot sign in, please submit a [WeChat login compatibility report](https
 - [x] Stickers (static WebP, animated TGS, and VP9 WebM with alpha → WeChat GIF)
 - [x] Images, Videos, Files (disk-streamed up to 1 GiB), and Voice messages (OGG/Opus → SILK v3 in-process)
 - [x] Location / Venue messages (native WeChat location card)
+- [x] Single, multi-select & merged/nested chat-history forwarding (Telegram native multi-select → Forward merges into a Rich preview card with Merge / One-by-One / Cancel; recent files & chat records reuse WeChat CDN with zero re-upload)
 - [x] Message recall: `/revoke` (reply to message) **or directly delete your own message in Telegram** (works in both supergroups and basic groups within WeChat's recall window)
 
 ### Routing modes: Standalone groups & Forum Topics

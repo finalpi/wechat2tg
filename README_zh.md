@@ -2,7 +2,7 @@
 
 中文 | [English](README.md)
 
-自托管的微信与 Telegram 双向消息桥接工具。
+自托管微信全功能客户端与 Telegram 双向桥接（Rust）：支持独立 WebUI（无需配置 Telegram 即可使用）、Telegram 双向同步、MCP Server、AI 助手与 Webhook 自动化。
 
 ## 警告信息
 
@@ -17,13 +17,11 @@
 
 | 需要什么 | 用途 |
 |---|---|
-| Telegram 机器人及 `BOT_TOKEN` | 通过 [@BotFather](https://t.me/BotFather) 创建，用于认证机器人。 |
-| Telegram `API_ID` 和 `API_HASH` | 在 [my.telegram.org](https://my.telegram.org/) 创建应用获取（`API_ID`/`API_HASH` 与 `TG_API_ID`/`TG_API_HASH` 两种变量名均兼容）。这两个值用于标识应用，不等于个人账号已登录。 |
-| Telegram 个人账号 | `/login` 会在没有可用会话时通过 MTProto 先登录个人账号，用于建群、拉 Bot 进群、整理文件夹、自动归档及话题群管理。 |
-| 微信账号和主力设备 | 完成 Telegram 登录后，用微信扫码或确认登录。`DEVICE_TYPE`（`WX_DEVICE_TYPE`）是服务端协议类型，与主力设备型号/版本无关。 |
+| 微信账号和主力设备 | 可直接在 WebUI 中扫码/确认登录微信，或在 Telegram 私聊执行 `/login`。`DEVICE_TYPE`（`WX_DEVICE_TYPE`）是服务端协议类型，与主力设备型号/版本无关。 |
 | 部署主机 | 推荐 Docker Compose v2；本地开发需 Rust 1.85+ 与 Node.js 22+。标准部署包含 `wechat2tg-rs`、`wx2tg-server` 和 Redis，`BASE_API`（`WX_SERVER_URL`）指向微信服务端 API。 |
+| *（可选）* Telegram `BOT_TOKEN`、`API_ID`、`API_HASH` 与个人账号 | **仅在需要 Telegram 双向桥接时配置。** 不配置 Telegram 也可独立运行 **WebUI、MCP Server、AI 助手与 Webhook 自动化**，后续随时可在 WebUI 内绑定或登录 Telegram。启用后，`BOT_TOKEN`（[@BotFather](https://t.me/BotFather)）+ `API_ID`/`API_HASH`（[my.telegram.org](https://my.telegram.org/)）+ MTProto 个人会话用于自动建群、文件夹整理、自动归档与话题群管理。 |
 
-**登录顺序：** 配好 Bot → 在机器人私聊发送 `/login` → 按提示完成 Telegram 个人账号登录（已有可用会话会自动跳过）→ 扫码或确认微信登录。Telegram 要求输入验证码不代表 `BOT_TOKEN` 或 `API_ID`/`API_HASH` 填错了。大文件收发（超 20 MiB / 50 MiB，最高 2 GiB）走 Bot 自己的 MTProto 会话，不消耗个人账号通道。
+**登录方式：** 直接打开 WebUI（`http://<服务器地址>:17863`）扫码登录微信（并按需同时登录 Telegram）；或配置好 Bot 后在机器人私聊发送 `/login` → 按提示完成 Telegram 个人账号登录 → 扫码或确认微信登录。大文件收发（超 20 MiB / 50 MiB，最高 2 GiB）走 Bot 自己的 MTProto 会话，不消耗个人账号通道。
 
 当前正式版：**`rs-v6.1.0`**。镜像发布通道（原生支持 `linux/amd64` 与 `linux/arm64`）：
 - **正式版**（推送标签 `rs-v6.<minor>.<patch>`，如 `rs-v6.1.0`）：`finalpi/wechat2tg:rs-v6.1.0`、`finalpi/wechat2tg:rs-v6`、`finalpi/wechat2tg:rs-latest`、`finalpi/wechat2tg:latest`（自动创建 GitHub Release）
@@ -41,14 +39,14 @@
 
 ### 主要功能
 
-1. 双向收发微信单聊、微信群聊、公众号以及企业微信（WeCom）消息
-2. 灵活的单聊/群聊消息屏蔽与完整 `/blacklist` 黑名单管理（支持增删改查）
-3. 多种 Telegram 会话路由模式：独立群模式（默认）、仅公众号话题模式、全量话题群（Forum Topics）模式，并支持单会话 `/fold` 与 `/popout` 双向迁移
-4. 7 天无活跃自动归档，新消息收发时自动移出归档
-5. 基于当前微信聊天上下文生成 AI 回复建议（`/ai`）
-6. 内置类微信风格 WebUI & PWA（支持 Telegram Mini App）、SSE 实时推送、浏览器桌面通知、群/好友管理、消息模板实时预览及热更新配置
+1. **支持脱离 Telegram 独立运行**：可纯作为自托管微信 WebUI + MCP + 自动化平台使用，也可同时启用完整的 Telegram 双向桥接
+2. 双向收发微信单聊、微信群聊、公众号以及企业微信（WeCom）消息，WebUI 与 Telegram 均支持单条、多选逐条及合并/嵌套聊天记录转发
+3. 内置现代 WebUI & PWA（支持 Telegram Mini App）：插件化主题与布局系统、文件拖拽上传与上传下载进度条、WebUI 独立 `/ai` 与常用指令、公众号置顶折叠、右键会话管理、SSE 实时推送及热更新配置
+4. 多种 Telegram 会话路由模式：独立群模式（默认）、仅公众号话题模式、全量话题群（Forum Topics）模式，支持单会话 `/fold` 与 `/popout` 互转及 7 天自动归档/活跃自动移出
+5. 灵活的单聊/群聊消息屏蔽与完整 `/blacklist` 黑名单管理（支持增删改查）
+6. 上下文感知的多模态 AI 助手（`/ai`）：WebUI 与 Telegram 通用，支持聊天记录、文档内容以及多模态模型的图片理解
 7. 11 个增强版微信 MCP 工具（`/mcp`），支持分页、增量拉取、精简模式、结构化 `@` 信息及只读/读写分离 Token
-8. 独立权限隔离的 Open API（`/api/open/*`）、内嵌 QuickJS（`rquickjs`）自动化脚本及可选 MQTT 掉线告警
+8. 独立权限隔离的 Open API（`/api/open/*`）、内嵌 QuickJS（`rquickjs`）自动化脚本（带可视化 Webhook 实时预览）及可选 MQTT 掉线告警
 
 ### 支持的消息类型
 
@@ -78,6 +76,7 @@
 - [x] 贴纸表情（静态 WebP、动态 TGS、透明通道 VP9 WebM 自动转微信 GIF）
 - [x] 图片、视频、文件（流式最高 1 GiB）及语音（OGG/Opus 进程内直转 SILK v3）
 - [x] 位置 / 地点消息（微信端收到原生位置卡片）
+- [x] 单条、多选逐条及合并/嵌套聊天记录转发（TG 原生多选转发自动聚合为 Rich 预览卡片供选择合并/逐条/取消；近期微信文件与聊天记录免重传直转）
 - [x] 撤回消息：引用回复发 `/revoke`，**或直接在 Telegram 删除自己刚发的消息**（超级群与普通基础群均支持，在微信撤回时限内自动同步撤回）
 
 ### 会话路由模式：独立群与话题群（Forum Topics）
