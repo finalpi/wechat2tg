@@ -1068,18 +1068,33 @@ impl Bridge {
         let bridge = Arc::clone(self);
         tokio::spawn(async move {
             sync_directory_task(&bridge.wx, &bridge.store, &wxid).await;
-            // Sync Telegram bound group titles/avatars after startup directory sync (`v6` `syncWechat` parity).
+            // Sync Telegram bound group titles/avatars after startup directory sync (`v6` `syncWechat` parity),
+            // and always self-heal placeholder raw-wxid titles (e.g. `12345@chatroom`) even when `sync_wechat` is off.
+            let sync_wechat = bridge.runtime_cfg.read().await.sync_wechat;
             if bridge.cfg.auto_sync_group_meta
-                && bridge.runtime_cfg.read().await.sync_wechat
                 && let Ok(bindings) = bridge.store.list_bindings().await
             {
                 for b in bindings {
                     if !b.enabled || b.tg_chat_id >= 0 {
                         continue;
                     }
-                    let (new_title, avatar_url) =
-                        bridge.conversation_meta(&b.wxid, b.is_room).await;
-                    if !new_title.trim().is_empty() && new_title != b.wxid {
+                    let has_raw_title = b.title.trim().is_empty()
+                        || b.title == b.wxid
+                        || is_likely_raw_wxid(&b.title);
+                    if !sync_wechat && !has_raw_title {
+                        continue;
+                    }
+                    let (new_title, avatar_url) = if has_raw_title {
+                        bridge
+                            .resolve_fresh_conversation_meta(&b.wxid, b.is_room)
+                            .await
+                    } else {
+                        bridge.conversation_meta(&b.wxid, b.is_room).await
+                    };
+                    if !new_title.trim().is_empty()
+                        && new_title != b.wxid
+                        && !is_likely_raw_wxid(&new_title)
+                    {
                         let _ = bridge
                             .sync_telegram_binding_metadata(&b, &new_title, &avatar_url, false)
                             .await;

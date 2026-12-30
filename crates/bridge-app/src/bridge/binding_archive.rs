@@ -328,7 +328,7 @@ impl Bridge {
             .flatten()
             .and_then(|raw| serde_json::from_str::<Binding>(&raw).ok());
         let (title, avatar_url) = self
-            .conversation_meta(&msg.conversation_id, msg.is_room)
+            .resolve_fresh_conversation_meta(&msg.conversation_id, msg.is_room)
             .await;
         if let Some(category) = self.forum_for(official_resolved, msg.is_room, &rt_cfg.forum_topics_mode) {
             let (chat, topic) = self
@@ -986,21 +986,59 @@ impl Bridge {
         let tg = self.tg.clone();
         let self_wxid = self.active_wxid().await.unwrap_or_default();
         let delete_notices = binding.is_room || self.runtime_cfg.read().await.delete_avatar_notices;
+        let delete_title_notices = self.runtime_cfg.read().await.delete_title_notices;
+        let need_title_repair = binding.title.trim().is_empty()
+            || binding.title == binding.wxid
+            || is_likely_raw_wxid(&binding.title);
         let routes = self.group_create_lock.clone();
         tokio::spawn(async move {
             let mut url = avatar_url;
-            if url.trim().is_empty()
+            let mut repaired_title: Option<String> = None;
+            if (url.trim().is_empty() || need_title_repair)
                 && !self_wxid.is_empty()
                 && let Ok((contacts, rooms)) = wx
                     .get_contact_details(&self_wxid, std::slice::from_ref(&binding.wxid))
                     .await
             {
                 if let Some(r) = rooms.into_iter().next() {
-                    url = r.avatar_url.clone();
+                    if url.trim().is_empty() {
+                        url = r.avatar_url.clone();
+                    }
+                    let dn = r.display_name().trim().to_string();
+                    if need_title_repair && !dn.is_empty() && dn != binding.wxid && !is_likely_raw_wxid(&dn) {
+                        repaired_title = Some(dn);
+                    }
                     let _ = store.upsert_room(&r).await;
                 } else if let Some(c) = contacts.into_iter().next() {
-                    url = c.avatar_url.clone();
+                    if url.trim().is_empty() {
+                        url = c.avatar_url.clone();
+                    }
+                    let dn = c.display_name().trim().to_string();
+                    if need_title_repair && !dn.is_empty() && dn != binding.wxid && !is_likely_raw_wxid(&dn) {
+                        repaired_title = Some(dn);
+                    }
                     let _ = store.upsert_contact(&c).await;
+                }
+            }
+            if let Some(new_title) = repaired_title
+                && binding.tg_topic_id.is_none()
+                && binding.tg_chat_id < 0
+            {
+                let _route = routes.read().await;
+                if matches!(
+                    store.get_binding_by_tg(binding.tg_chat_id, binding.tg_topic_id).await,
+                    Ok(Some(current)) if current.wxid == binding.wxid
+                ) && let Ok(notice_ids) = user_mtp
+                    .update_group_title(binding.tg_chat_id, &new_title)
+                    .await
+                {
+                    binding.title = new_title;
+                    binding.updated_at = Utc::now().timestamp();
+                    let _ = store.update_binding(&binding).await;
+                    if delete_title_notices {
+                        crate::notices::cleanup(store.as_ref(), &tg, &binding, true, &notice_ids)
+                            .await;
+                    }
                 }
             }
             if url.trim().is_empty() {
@@ -1086,6 +1124,124 @@ impl Bridge {
                 None => (wxid.to_string(), String::new()),
             }
         }
+    }
+
+    /// Resolves `(title, avatar_url)` for group/topic creation or raw-wxid repair:
+    /// checks local SQLite first, then queries WeChat `get_contact_details` on cache miss or
+    /// placeholder raw-wxid title, and for unnamed WeChat rooms synthesizes a WeChat-style
+    /// member-list title (e.g. `A、B、C`) rather than falling back to `12345@chatroom`.
+    pub(crate) async fn resolve_fresh_conversation_meta(
+        &self,
+        wxid: &str,
+        is_room: bool,
+    ) -> (String, String) {
+        let (mut title, mut avatar_url) = self.conversation_meta(wxid, is_room).await;
+        if !is_room && wxid == "app" {
+            return (title, avatar_url);
+        }
+        let title_missing =
+            title.trim().is_empty() || title == wxid || is_likely_raw_wxid(&title);
+        let self_wxid = self.active_wxid().await.unwrap_or_default();
+
+        if (title_missing || avatar_url.trim().is_empty()) && !self_wxid.is_empty() {
+            let target = vec![wxid.to_string()];
+            if let Ok(Ok((contacts, rooms))) = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.wx.get_contact_details(&self_wxid, &target),
+            )
+            .await
+            {
+                if is_room {
+                    if let Some(r) = rooms
+                        .into_iter()
+                        .find(|r| r.chatroom_id == wxid)
+                    {
+                        let _ = self.store.upsert_room(&r).await;
+                        if !r.avatar_url.trim().is_empty() {
+                            avatar_url = r.avatar_url.clone();
+                        }
+                        let candidate = self
+                            .group_title(true, &r.name, &r.remark, r.display_name())
+                            .await;
+                        if !candidate.trim().is_empty()
+                            && candidate != wxid
+                            && !is_likely_raw_wxid(&candidate)
+                        {
+                            title = candidate;
+                        }
+                    } else if let Some(c) = contacts.into_iter().find(|c| c.wxid == wxid) {
+                        if !c.avatar_url.trim().is_empty() {
+                            avatar_url = c.avatar_url.clone();
+                        }
+                        let candidate = self
+                            .group_title(true, &c.nickname, &c.remark, c.display_name())
+                            .await;
+                        if !candidate.trim().is_empty()
+                            && candidate != wxid
+                            && !is_likely_raw_wxid(&candidate)
+                        {
+                            title = candidate;
+                        }
+                    }
+                } else if let Some(c) = contacts.into_iter().find(|c| c.wxid == wxid) {
+                    let _ = self.store.upsert_contact(&c).await;
+                    if !c.avatar_url.trim().is_empty() {
+                        avatar_url = c.avatar_url.clone();
+                    }
+                    let candidate = self
+                        .group_title(false, &c.nickname, &c.remark, c.display_name())
+                        .await;
+                    if !candidate.trim().is_empty()
+                        && candidate != wxid
+                        && !is_likely_raw_wxid(&candidate)
+                    {
+                        title = candidate;
+                    }
+                }
+            }
+        }
+
+        // Unnamed WeChat groups have empty `name`/`remark` until someone sets a group name.
+        // Synthesize a clean WeChat-style member-list name instead of raw `12345@chatroom`.
+        if is_room && (title.trim().is_empty() || title == wxid || is_likely_raw_wxid(&title)) {
+            let mut members = self.store.list_room_members(wxid).await.unwrap_or_default();
+            if members.is_empty()
+                && !self_wxid.is_empty()
+                && let Ok(Ok(fetched)) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.wx.get_chatroom_members(&self_wxid, wxid),
+                )
+                .await
+                && !fetched.is_empty()
+            {
+                let _ = self.store.upsert_room_members(&fetched).await;
+                members = fetched;
+            }
+            let mut names: Vec<String> = Vec::new();
+            for m in &members {
+                let n = m.best_name().trim();
+                if !n.is_empty()
+                    && n != m.wxid
+                    && !is_likely_raw_wxid(n)
+                    && !names.iter().any(|existing| existing == n)
+                {
+                    names.push(n.to_string());
+                    if names.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if !names.is_empty() {
+                let sep = if self.is_en().await { ", " } else { "、" };
+                let joined: String = names.join(sep).chars().take(64).collect();
+                let candidate = self.group_title(true, &joined, "", &joined).await;
+                if !candidate.trim().is_empty() {
+                    title = candidate;
+                }
+            }
+        }
+
+        (title, avatar_url)
     }
 
     pub(super) async fn resolve_sender_name(&self, self_wxid: &str, msg: &CanonicalMessage) -> String {

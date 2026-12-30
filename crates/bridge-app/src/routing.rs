@@ -710,7 +710,18 @@ impl Bridge {
                 let _ = user.archive_chats(&[prev.tg_chat_id], false).await;
             }
         } else if fold {
-            let (chat, topic) = self.new_topic(to, &old.title, &old.wxid).await?;
+            if next.title.trim().is_empty()
+                || next.title == next.wxid
+                || crate::bridge::is_likely_raw_wxid(&next.title)
+            {
+                let (fresh_title, _) = self
+                    .resolve_fresh_conversation_meta(&next.wxid, next.is_room)
+                    .await;
+                if !fresh_title.trim().is_empty() {
+                    next.title = fresh_title;
+                }
+            }
+            let (chat, topic) = self.new_topic(to, &next.title, &old.wxid).await?;
             next.tg_chat_id = chat;
             next.tg_topic_id = Some(topic);
         } else {
@@ -721,9 +732,20 @@ impl Bridge {
             };
             let user = self.user_mtproto.as_ref().context(login_hint)?;
             ensure!(user.is_authorized().await, "{login_hint}");
+            if next.title.trim().is_empty()
+                || next.title == next.wxid
+                || crate::bridge::is_likely_raw_wxid(&next.title)
+            {
+                let (fresh_title, _) = self
+                    .resolve_fresh_conversation_meta(&next.wxid, next.is_room)
+                    .await;
+                if !fresh_title.trim().is_empty() {
+                    next.title = fresh_title;
+                }
+            }
             next.tg_chat_id = user
                 .create_bound_group(
-                    &old.title,
+                    &next.title,
                     self.owner_id(),
                     self.bot_id,
                     self.bot_username.as_deref(),

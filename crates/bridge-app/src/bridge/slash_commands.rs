@@ -2358,8 +2358,10 @@ impl Bridge {
                                     .await;
                                 return;
                             }
-                            let is_room = arg.ends_with("@chatroom");
-                            let (title, avatar_url) = self.conversation_meta(arg, is_room).await;
+                            let is_room =
+                                arg.ends_with("@chatroom") || arg.ends_with("@im.chatroom");
+                            let (title, avatar_url) =
+                                self.resolve_fresh_conversation_meta(arg, is_room).await;
                             match u
                                 .create_bound_group(
                                     &title,
@@ -2811,7 +2813,8 @@ impl Bridge {
                     .into()
                 } else {
                     let is_room = arg.ends_with("@chatroom") || arg.ends_with("@im.chatroom");
-                    let (title, avatar_url) = self.conversation_meta(arg, is_room).await;
+                    let (title, avatar_url) =
+                        self.resolve_fresh_conversation_meta(arg, is_room).await;
                     let binding = Binding {
                         wxid: arg.to_string(),
                         tg_chat_id: msg.chat.id,

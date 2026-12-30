@@ -788,8 +788,9 @@ impl Bridge {
                             .await
                         {
                             Ok(()) => {
-                                let (title, avatar_url) =
-                                    self.conversation_meta(&binding.wxid, is_room).await;
+                                let (title, avatar_url) = self
+                                    .resolve_fresh_conversation_meta(&binding.wxid, is_room)
+                                    .await;
                                 let sync_title = if !title.trim().is_empty() {
                                     title
                                 } else {
@@ -916,8 +917,9 @@ impl Bridge {
                         let rt_cfg = self.runtime_cfg.read().await.clone();
                         // Apply configured `CREATE_CONTACT_NAME` / `CREATE_ROOM_NAME` templates
                         // consistently with auto-creation and `/sync` (`v6:TelegramGroupOperateService`).
-                        let (fmt_title, avatar_url) =
-                            self.conversation_meta(&item.action, is_room).await;
+                        let (fmt_title, avatar_url) = self
+                            .resolve_fresh_conversation_meta(&item.action, is_room)
+                            .await;
                         let target_title = if !fmt_title.trim().is_empty() {
                             fmt_title
                         } else {
