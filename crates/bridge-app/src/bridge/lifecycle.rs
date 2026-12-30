@@ -1068,11 +1068,65 @@ impl Bridge {
         let bridge = Arc::clone(self);
         tokio::spawn(async move {
             sync_directory_task(&bridge.wx, &bridge.store, &wxid).await;
-            // Sync Telegram bound group titles/avatars after startup directory sync (`v6` `syncWechat` parity),
-            // and always self-heal placeholder raw-wxid titles (e.g. `12345@chatroom`) even when `sync_wechat` is off.
-            let sync_wechat = bridge.runtime_cfg.read().await.sync_wechat;
-            if bridge.cfg.auto_sync_group_meta
-                && let Ok(bindings) = bridge.store.list_bindings().await
+            // Startup WeChat session restore runs before User MTProto connects (~5s later).
+            // Wait briefly for User MTProto readiness so startup title/avatar sync and raw-wxid
+            // self-healing actually execute instead of silently skipping on `!is_authorized()`.
+            if let Some(ref user_mtp) = bridge.user_mtproto {
+                for _ in 0..40 {
+                    if user_mtp.is_authorized().await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+            bridge.sync_bound_group_titles_after_directory_sync().await;
+        });
+    }
+
+    async fn sync_bound_group_titles_after_directory_sync(&self) {
+        // Sync Telegram bound group titles/avatars after directory sync (`v6` `syncWechat` parity),
+        // and always self-heal placeholder raw-wxid titles (e.g. `12345@chatroom`) even when `sync_wechat` is off.
+        let sync_wechat = self.runtime_cfg.read().await.sync_wechat;
+        if !self.cfg.auto_sync_group_meta {
+            return;
+        }
+        let Ok(bindings) = self.store.list_bindings().await else {
+            return;
+        };
+        for b in bindings {
+            if !b.enabled || b.tg_chat_id >= 0 {
+                continue;
+            }
+            let has_raw_title = b.title.trim().is_empty()
+                || b.title == b.wxid
+                || is_likely_raw_wxid(&b.title);
+            if !sync_wechat && !has_raw_title {
+                continue;
+            }
+            let (new_title, avatar_url) = if has_raw_title {
+                self.resolve_fresh_conversation_meta(&b.wxid, b.is_room)
+                    .await
+            } else {
+                self.conversation_meta(&b.wxid, b.is_room).await
+            };
+            if !new_title.trim().is_empty()
+                && new_title != b.wxid
+                && !is_likely_raw_wxid(&new_title)
+            {
+                let _ = self
+                    .sync_telegram_binding_metadata(&b, &new_title, &avatar_url, false)
+                    .await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+
+    pub async fn periodic_directory_sync(&self) {
+        if let Some(wxid) = self.active_wxid().await {
+            sync_directory_task(&self.wx, &self.store, &wxid).await;
+            // Opportunistically heal any placeholder raw-wxid group titles (zero overhead when none exist).
+            if self.cfg.auto_sync_group_meta
+                && let Ok(bindings) = self.store.list_bindings().await
             {
                 for b in bindings {
                     if !b.enabled || b.tg_chat_id >= 0 {
@@ -1081,33 +1135,23 @@ impl Bridge {
                     let has_raw_title = b.title.trim().is_empty()
                         || b.title == b.wxid
                         || is_likely_raw_wxid(&b.title);
-                    if !sync_wechat && !has_raw_title {
+                    if !has_raw_title {
                         continue;
                     }
-                    let (new_title, avatar_url) = if has_raw_title {
-                        bridge
-                            .resolve_fresh_conversation_meta(&b.wxid, b.is_room)
-                            .await
-                    } else {
-                        bridge.conversation_meta(&b.wxid, b.is_room).await
-                    };
+                    let (new_title, avatar_url) = self
+                        .resolve_fresh_conversation_meta(&b.wxid, b.is_room)
+                        .await;
                     if !new_title.trim().is_empty()
                         && new_title != b.wxid
                         && !is_likely_raw_wxid(&new_title)
                     {
-                        let _ = bridge
+                        let _ = self
                             .sync_telegram_binding_metadata(&b, &new_title, &avatar_url, false)
                             .await;
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 }
             }
-        });
-    }
-
-    pub async fn periodic_directory_sync(&self) {
-        if let Some(wxid) = self.active_wxid().await {
-            sync_directory_task(&self.wx, &self.store, &wxid).await;
         }
     }
 
