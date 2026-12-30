@@ -1083,7 +1083,7 @@ impl Bridge {
         });
     }
 
-    async fn sync_bound_group_titles_after_directory_sync(&self) {
+    pub(crate) async fn sync_bound_group_titles_after_directory_sync(&self) {
         // Sync Telegram bound group titles/avatars after directory sync (`v6` `syncWechat` parity),
         // and always self-heal placeholder raw-wxid titles (e.g. `12345@chatroom`) even when `sync_wechat` is off.
         let sync_wechat = self.runtime_cfg.read().await.sync_wechat;

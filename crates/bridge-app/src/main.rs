@@ -1646,6 +1646,9 @@ async fn run_telegram_runtime(
         let online_bridge = Arc::clone(&tg_bridge);
         tokio::spawn(async move {
             online_bridge.notify_startup_online_once().await;
+            online_bridge
+                .sync_bound_group_titles_after_directory_sync()
+                .await;
         });
     }
 
