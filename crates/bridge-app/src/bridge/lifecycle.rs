@@ -1498,6 +1498,7 @@ impl Bridge {
 
 }
 
+#[cfg(test)]
 pub(super) async fn sync_directory_task(
     wx: &WechatPadClient,
     store: &Arc<dyn BridgeStore>,
