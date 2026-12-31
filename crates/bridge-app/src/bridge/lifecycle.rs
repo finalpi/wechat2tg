@@ -1061,13 +1061,20 @@ impl Bridge {
     }
 
     pub(crate) async fn run_directory_sync_now(&self, wxid: &str) {
-        sync_directory_task(&self.wx, &self.store, wxid).await;
+        sync_directory_task_with_webui(&self.wx, &self.store, wxid, self.webui_state.as_ref())
+            .await;
     }
 
     pub fn spawn_background_directory_sync(self: &Arc<Self>, wxid: String) {
         let bridge = Arc::clone(self);
         tokio::spawn(async move {
-            sync_directory_task(&bridge.wx, &bridge.store, &wxid).await;
+            sync_directory_task_with_webui(
+                &bridge.wx,
+                &bridge.store,
+                &wxid,
+                bridge.webui_state.as_ref(),
+            )
+            .await;
             // Startup WeChat session restore runs before User MTProto connects (~5s later).
             // Wait briefly for User MTProto readiness so startup title/avatar sync and raw-wxid
             // self-healing actually execute instead of silently skipping on `!is_authorized()`.
@@ -1123,7 +1130,8 @@ impl Bridge {
 
     pub async fn periodic_directory_sync(&self) {
         if let Some(wxid) = self.active_wxid().await {
-            sync_directory_task(&self.wx, &self.store, &wxid).await;
+            sync_directory_task_with_webui(&self.wx, &self.store, &wxid, self.webui_state.as_ref())
+                .await;
             // Opportunistically heal any placeholder raw-wxid group titles (zero overhead when none exist).
             if self.cfg.auto_sync_group_meta
                 && let Ok(bindings) = self.store.list_bindings().await
@@ -1490,11 +1498,25 @@ impl Bridge {
 
 }
 
-pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn BridgeStore>, wxid: &str) {
+pub(super) async fn sync_directory_task(
+    wx: &WechatPadClient,
+    store: &Arc<dyn BridgeStore>,
+    wxid: &str,
+) {
+    sync_directory_task_with_webui(wx, store, wxid, None).await;
+}
+
+pub(super) async fn sync_directory_task_with_webui(
+    wx: &WechatPadClient,
+    store: &Arc<dyn BridgeStore>,
+    wxid: &str,
+    webui: Option<&Arc<WebUiState>>,
+) {
     let mut wx_seq = 0i64;
     let mut room_seq = 0i64;
     let mut authoritative_contacts: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut fetched_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut completed_full_contact_list = false;
     for page in 0..500 {
         let Ok(resp) = wx.get_contact_list(wxid, wx_seq, room_seq).await else {
@@ -1520,16 +1542,22 @@ pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn Br
             break;
         }
         for id in &ids {
+            fetched_ids.insert(id.clone());
             if !id.ends_with("@chatroom") && !id.ends_with("@im.chatroom") {
                 authoritative_contacts.insert(id.clone());
             }
         }
+        let mut page_updated = false;
         for chunk in ids.chunks(20) {
             if let Ok((contacts, rooms, official_exts)) =
                 wx.get_contact_details_with_ext(wxid, chunk).await
             {
-                let _ = store.upsert_contacts_batch(&contacts).await;
-                let _ = store.upsert_rooms_batch(&rooms).await;
+                if !contacts.is_empty() && store.upsert_contacts_batch(&contacts).await.is_ok() {
+                    page_updated = true;
+                }
+                if !rooms.is_empty() && store.upsert_rooms_batch(&rooms).await.is_ok() {
+                    page_updated = true;
+                }
                 for (official_wxid, ext) in official_exts {
                     if let Some(st) = ext.service_type {
                         let _ = store
@@ -1546,6 +1574,9 @@ pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn Br
                     }
                 }
             }
+        }
+        if page_updated && let Some(wui) = webui {
+            wui.publish_event(WebUiEvent::Contacts);
         }
         let next_wx = data
             .get("CurrentWxcontactSeq")
@@ -1575,10 +1606,11 @@ pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn Br
         wx_seq = next_wx;
         room_seq = next_room;
     }
-    // Merge bound contacts/rooms that might not have appeared in GetContactList (`v6` parity),
-    // e.g. @openim enterprise DM bindings.
+    // Merge bound contacts/rooms AND active inbox conversations (e.g. unsaved WeChat groups
+    // in standalone WebUI mode or @openim enterprise chats) that do not appear in GetContactList.
+    let mut extra_ids = Vec::new();
+    let mut extra_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(bindings) = store.list_bindings().await {
-        let mut extra_ids = Vec::new();
         for b in &bindings {
             let id = b.wxid.trim();
             if id.is_empty() || id == "app" {
@@ -1587,31 +1619,60 @@ pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn Br
             if !b.is_room && !id.ends_with("@chatroom") && !id.ends_with("@im.chatroom") {
                 authoritative_contacts.insert(id.to_string());
             }
-            extra_ids.push(id.to_string());
+            if !fetched_ids.contains(id) && extra_seen.insert(id.to_string()) {
+                extra_ids.push(id.to_string());
+            }
         }
-        for chunk in extra_ids.chunks(20) {
-            if let Ok((contacts, rooms, official_exts)) =
-                wx.get_contact_details_with_ext(wxid, chunk).await
-            {
-                let _ = store.upsert_contacts_batch(&contacts).await;
-                let _ = store.upsert_rooms_batch(&rooms).await;
-                for (official_wxid, ext) in official_exts {
-                    if let Some(st) = ext.service_type {
-                        let _ = store
-                            .set_app_setting(
-                                &format!("official-service-type:{official_wxid}"),
-                                &st.to_string(),
-                            )
-                            .await;
-                    }
-                    if let Some(menu) = ext.menu_json {
-                        let _ = store
-                            .set_app_setting(&format!("official-menu:{official_wxid}"), &menu)
-                            .await;
-                    }
+    }
+    if let Ok(convs) = store.list_inbox_conversations(None, 5000).await {
+        for c in &convs {
+            let id = c.wxid.trim();
+            if id.is_empty() || id == "app" || id == "filehelper" {
+                continue;
+            }
+            let is_room = id.ends_with("@chatroom") || id.ends_with("@im.chatroom");
+            let is_special_dm = id.ends_with("@openim") || id.starts_with("gh_");
+            if !is_room && !is_special_dm {
+                continue;
+            }
+            if is_special_dm {
+                authoritative_contacts.insert(id.to_string());
+            }
+            if !fetched_ids.contains(id) && extra_seen.insert(id.to_string()) {
+                extra_ids.push(id.to_string());
+            }
+        }
+    }
+    let mut extra_updated = false;
+    for chunk in extra_ids.chunks(20) {
+        if let Ok((contacts, rooms, official_exts)) =
+            wx.get_contact_details_with_ext(wxid, chunk).await
+        {
+            if !contacts.is_empty() && store.upsert_contacts_batch(&contacts).await.is_ok() {
+                extra_updated = true;
+            }
+            if !rooms.is_empty() && store.upsert_rooms_batch(&rooms).await.is_ok() {
+                extra_updated = true;
+            }
+            for (official_wxid, ext) in official_exts {
+                if let Some(st) = ext.service_type {
+                    let _ = store
+                        .set_app_setting(
+                            &format!("official-service-type:{official_wxid}"),
+                            &st.to_string(),
+                        )
+                        .await;
+                }
+                if let Some(menu) = ext.menu_json {
+                    let _ = store
+                        .set_app_setting(&format!("official-menu:{official_wxid}"), &menu)
+                        .await;
                 }
             }
         }
+    }
+    if extra_updated && let Some(wui) = webui {
+        wui.publish_event(WebUiEvent::Contacts);
     }
     // Prune non-friend / stale contact rows (e.g. non-friend group members previously seeded
     // into `contacts`) once we have a complete authoritative `GetContactList` snapshot.
@@ -1653,10 +1714,17 @@ pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn Br
             }
         }
     }
+    let mut synced_members = false;
     for rid in room_ids {
-        if let Ok((members, _avatars)) = wx.get_chatroom_members_with_avatars(wxid, &rid).await {
-            let _ = store.upsert_room_members(&members).await;
+        if let Ok((members, _avatars)) = wx.get_chatroom_members_with_avatars(wxid, &rid).await
+            && !members.is_empty()
+            && store.upsert_room_members(&members).await.is_ok()
+        {
+            synced_members = true;
         }
+    }
+    if synced_members && let Some(wui) = webui {
+        wui.publish_event(WebUiEvent::Contacts);
     }
     debug!(%wxid, "contact/room/member directory sync finished");
 }

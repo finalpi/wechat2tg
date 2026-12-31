@@ -767,6 +767,15 @@ impl Bridge {
                 .await
         };
 
+        // Ensure unsaved WeChat rooms (and uncached DM contacts) get their real title & avatar
+        // hydrated even in standalone WebUI mode when Telegram bridging is disabled.
+        self.spawn_hydrate_inbound_conversation_meta_if_missing(
+            self_wxid,
+            &msg.conversation_id,
+            msg.is_room,
+        )
+        .await;
+
         if skip_official {
             debug!(
                 conv = %msg.conversation_id,
@@ -3237,6 +3246,96 @@ impl Bridge {
             return Some(att_id);
         }
         None
+    }
+
+    /// Background-hydrates `rooms` / `contacts` metadata on the first message from an unsaved
+    /// WeChat group or uncached contact so WebUI displays real names & avatars immediately even
+    /// without Telegram bindings (`standalone-webui` / unbound chats).
+    pub(super) async fn spawn_hydrate_inbound_conversation_meta_if_missing(
+        &self,
+        self_wxid: &str,
+        conv_id: &str,
+        is_room: bool,
+    ) {
+        let conv = conv_id.trim();
+        if self_wxid.trim().is_empty() || conv.is_empty() || conv == "app" || conv == "filehelper" {
+            return;
+        }
+        let needs_hydrate = if is_room {
+            match self.store.get_room(conv).await.ok().flatten() {
+                None => true,
+                Some(r) => {
+                    r.name.trim().is_empty()
+                        && r.remark.trim().is_empty()
+                        && r.avatar_url.trim().is_empty()
+                }
+            }
+        } else {
+            self.store.get_contact(conv).await.ok().flatten().is_none()
+        };
+        if !needs_hydrate {
+            return;
+        }
+
+        static INBOUND_META_COOLDOWN: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<String, std::time::Instant>>,
+        > = std::sync::OnceLock::new();
+        {
+            let map = INBOUND_META_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            if guard.len() > 1000 {
+                guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(600));
+            }
+            if guard
+                .get(conv)
+                .is_some_and(|ts| now.duration_since(*ts) < Duration::from_secs(60))
+            {
+                return;
+            }
+            guard.insert(conv.to_string(), now);
+        }
+
+        let wx = self.wx.clone();
+        let store = Arc::clone(&self.store);
+        let wui = self.webui_state.clone();
+        let self_wxid = self_wxid.to_string();
+        let target = conv.to_string();
+        tokio::spawn(async move {
+            let ids = vec![target.clone()];
+            if let Ok(Ok((contacts, rooms, official_exts))) = tokio::time::timeout(
+                Duration::from_secs(8),
+                wx.get_contact_details_with_ext(&self_wxid, &ids),
+            )
+            .await
+            {
+                let mut changed = false;
+                if !contacts.is_empty() && store.upsert_contacts_batch(&contacts).await.is_ok() {
+                    changed = true;
+                }
+                if !rooms.is_empty() && store.upsert_rooms_batch(&rooms).await.is_ok() {
+                    changed = true;
+                }
+                for (official_wxid, ext) in official_exts {
+                    if let Some(st) = ext.service_type {
+                        let _ = store
+                            .set_app_setting(
+                                &format!("official-service-type:{official_wxid}"),
+                                &st.to_string(),
+                            )
+                            .await;
+                    }
+                    if let Some(menu) = ext.menu_json {
+                        let _ = store
+                            .set_app_setting(&format!("official-menu:{official_wxid}"), &menu)
+                            .await;
+                    }
+                }
+                if changed && let Some(wui) = wui {
+                    wui.publish_event(WebUiEvent::Contacts);
+                }
+            }
+        });
     }
 
     pub(super) async fn record_inbox_message(

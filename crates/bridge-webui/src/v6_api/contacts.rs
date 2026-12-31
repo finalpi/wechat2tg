@@ -1,4 +1,127 @@
 use super::*;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+static CONTACTS_HYDRATE_COOLDOWN: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+    OnceLock::new();
+
+fn is_raw_wechat_placeholder(name: &str, wxid: &str) -> bool {
+    let t = name.trim();
+    t.is_empty()
+        || t == wxid
+        || t.ends_with("@chatroom")
+        || t.ends_with("@im.chatroom")
+        || t.starts_with("wxid_")
+        || t.starts_with("gh_")
+        || t.ends_with("@openim")
+}
+
+fn claim_contacts_to_hydrate(candidates: Vec<String>) -> Vec<String> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let map = CONTACTS_HYDRATE_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if guard.len() > 1000 {
+        guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(600));
+    }
+    let mut out = Vec::new();
+    for id in candidates {
+        if out.len() >= 40 {
+            break;
+        }
+        if id.trim().is_empty() || id == "app" || id == "filehelper" {
+            continue;
+        }
+        if guard
+            .get(&id)
+            .is_some_and(|ts| now.duration_since(*ts) < Duration::from_secs(60))
+        {
+            continue;
+        }
+        guard.insert(id.clone(), now);
+        out.push(id);
+    }
+    out
+}
+
+fn spawn_hydrate_missing_contacts(state: Arc<WebUiState>, ids: Vec<String>) {
+    let to_fetch = claim_contacts_to_hydrate(ids);
+    if to_fetch.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(Some(session)) = state.store.get_session().await else {
+            return;
+        };
+        if session.wxid.trim().is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for chunk in to_fetch.chunks(20) {
+            if let Ok(Ok((contacts, rooms, official_exts))) = tokio::time::timeout(
+                Duration::from_secs(12),
+                state
+                    .wx
+                    .get_contact_details_with_ext(&session.wxid, chunk),
+            )
+            .await
+            {
+                if !contacts.is_empty() && state.store.upsert_contacts_batch(&contacts).await.is_ok()
+                {
+                    changed = true;
+                }
+                if !rooms.is_empty() && state.store.upsert_rooms_batch(&rooms).await.is_ok() {
+                    changed = true;
+                }
+                for (official_wxid, ext) in official_exts {
+                    if let Some(st) = ext.service_type {
+                        let _ = state
+                            .store
+                            .set_app_setting(
+                                &format!("official-service-type:{official_wxid}"),
+                                &st.to_string(),
+                            )
+                            .await;
+                    }
+                    if let Some(menu) = ext.menu_json {
+                        let _ = state
+                            .store
+                            .set_app_setting(&format!("official-menu:{official_wxid}"), &menu)
+                            .await;
+                    }
+                }
+                // For unnamed WeChat rooms (empty name & remark), ensure members are cached so
+                // WebUI can immediately render a friendly WeChat-style member-list title.
+                for r in &rooms {
+                    if r.name.trim().is_empty()
+                        && r.remark.trim().is_empty()
+                        && state
+                            .store
+                            .list_room_members(&r.chatroom_id)
+                            .await
+                            .is_ok_and(|m| m.is_empty())
+                        && let Ok(Ok(members)) = tokio::time::timeout(
+                            Duration::from_secs(6),
+                            state
+                                .wx
+                                .get_chatroom_members(&session.wxid, &r.chatroom_id),
+                        )
+                        .await
+                        && !members.is_empty()
+                        && state.store.upsert_room_members(&members).await.is_ok()
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            state.publish_event(WebUiEvent::Contacts);
+        }
+    });
+}
 
 /// Exact `ContactsPage` contract for `GET /api/contacts?q=&kind=&offset=&order=`.
 /// Merges `inbox` conversation summaries + `bindings` + `contacts` + `rooms` so all
@@ -330,8 +453,55 @@ pub(crate) async fn handle_v6_contacts(
         });
     }
     let filtered_total = all.len();
-    let page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
+    let mut page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
     let has_more = offset.saturating_add(page.len()) < filtered_total;
+
+    // 1. For unnamed rooms on the current page whose title is still a raw `@chatroom`, synthesize
+    //    a friendly WeChat-style display name from cached `room_members` (without mutating `rooms`).
+    // 2. Trigger non-blocking background hydration for any visible items missing name or avatar so
+    //    first-time WebUI opens and standalone-WebUI chats populate names/avatars live via SSE.
+    let mut hydrate_ids: Vec<String> = Vec::new();
+    let is_en = bridge_core::is_default_language_en();
+    for item in &mut page {
+        let wxid = item["wxId"].as_str().unwrap_or("").to_string();
+        let name = item["name"].as_str().unwrap_or("");
+        let is_group = item["kind"].as_str() == Some("group");
+        let has_avatar = item["hasAvatar"].as_bool().unwrap_or(false);
+        let raw_name = is_raw_wechat_placeholder(name, &wxid);
+        if raw_name || (is_group && !has_avatar) {
+            hydrate_ids.push(wxid.clone());
+        }
+        if is_group
+            && raw_name
+            && let Ok(members) = state.store.list_room_members(&wxid).await
+            && !members.is_empty()
+        {
+            let mut names: Vec<String> = Vec::new();
+            for m in &members {
+                let n = m.best_name().trim();
+                if !n.is_empty()
+                    && !is_raw_wechat_placeholder(n, &m.wxid)
+                    && !names.iter().any(|existing| existing == n)
+                {
+                    names.push(n.to_string());
+                    if names.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if !names.is_empty() {
+                let sep = if is_en { ", " } else { "、" };
+                let joined: String = names.join(sep).chars().take(64).collect();
+                let initial = bridge_core::contact_index_letter(&joined);
+                item["name"] = json!(joined);
+                item["nickname"] = json!(joined);
+                item["indexLetter"] = json!(initial);
+            }
+        }
+    }
+    if !hydrate_ids.is_empty() {
+        spawn_hydrate_missing_contacts(Arc::clone(&state), hydrate_ids);
+    }
 
     Json(json!({
         "contacts": page,
