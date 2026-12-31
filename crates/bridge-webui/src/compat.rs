@@ -214,18 +214,6 @@ const FIELDS: &[(&str, &str, &str, &str)] = &[
         "微信表情映射",
         "boolean",
     ),
-    (
-        "forward",
-        "AUTO_DOWNLOAD_SMALL_FILE",
-        "小文件自动接收",
-        "boolean",
-    ),
-    (
-        "forward",
-        "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB",
-        "小文件自动接收上限（MiB）",
-        "number",
-    ),
     ("proxy", "PROXY_PROTOCOL", "Telegram 代理协议", "select"),
     ("proxy", "PROXY_HOST", "Telegram 代理主机", "text"),
     ("proxy", "PROXY_PORT", "Telegram 代理端口", "number"),
@@ -292,6 +280,36 @@ const FIELDS: &[(&str, &str, &str, &str)] = &[
         "消息保留天数",
         "number",
     ),
+    (
+        "advanced",
+        "AUTO_DOWNLOAD_SMALL_FILE",
+        "小文件自动接收",
+        "boolean",
+    ),
+    (
+        "advanced",
+        "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB",
+        "小文件自动接收上限（MiB）",
+        "number",
+    ),
+    (
+        "advanced",
+        "WEBUI_AUTO_CACHE_MEDIA",
+        "纯 WebUI 自动缓存入站媒体",
+        "boolean",
+    ),
+    (
+        "advanced",
+        "WEBUI_MEDIA_CACHE_RETENTION_DAYS",
+        "媒体缓存保留天数",
+        "number",
+    ),
+    (
+        "advanced",
+        "WEBUI_MEDIA_CACHE_MAX_MB",
+        "媒体缓存容量上限（MiB）",
+        "number",
+    ),
     ("advanced", "LOG_LEVEL", "日志级别", "select"),
     ("advanced", "DEBUG_MODE", "调试模式", "boolean"),
 ];
@@ -315,6 +333,8 @@ fn range(key: &str) -> (i64, i64) {
         "SEND_TO_TG_RETRY_DELAY" => (100, 60000),
         "MESSAGE_BUFFER_EXPIRE_TIME" => (1000, 31536000000),
         "MESSAGE_RETENTION_DAYS" => (1, 3650),
+        "WEBUI_MEDIA_CACHE_RETENTION_DAYS" => (0, 3650),
+        "WEBUI_MEDIA_CACHE_MAX_MB" => (100, 102400),
         "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => (1, 45),
         "AI_CONTEXT_LIMIT" => (1, 200),
         _ => (0, 1000),
@@ -378,6 +398,9 @@ fn field_label(key: &str, zh_label: &'static str, is_en: bool) -> &'static str {
         "MESSAGE_BUFFER_EXPIRE_TIME" => "Message Buffer TTL (ms)",
         "AUTO_DELETE_OLD_MESSAGES" => "Auto-Clean Message History",
         "MESSAGE_RETENTION_DAYS" => "Message Retention Days",
+        "WEBUI_AUTO_CACHE_MEDIA" => "Auto-Cache Inbound Media (WebUI-Only)",
+        "WEBUI_MEDIA_CACHE_RETENTION_DAYS" => "Media Cache Retention Days",
+        "WEBUI_MEDIA_CACHE_MAX_MB" => "Media Cache Size Cap (MiB)",
         "LOG_LEVEL" => "Log Level",
         "DEBUG_MODE" => "Debug Mode",
         _ => zh_label,
@@ -402,6 +425,9 @@ fn field_description(key: &str, is_en: bool) -> &'static str {
             "WEBUI_MINI_APP_URL" => "HTTPS URL to open this console from the Telegram menu.",
             "AUTO_DELETE_OLD_MESSAGES" => "Periodically purge expired message history.",
             "MESSAGE_RETENTION_DAYS" => "Number of days to keep message history (1–3650).",
+            "WEBUI_AUTO_CACHE_MEDIA" => "In standalone WebUI mode (no Telegram), automatically cache inbound images, stickers, voice notes, and small files locally before WeChat CDN expires; live.",
+            "WEBUI_MEDIA_CACHE_RETENTION_DAYS" => "Automatically delete cached local media files older than this many days (0 = disable age cleanup, default 30); live.",
+            "WEBUI_MEDIA_CACHE_MAX_MB" => "Maximum disk size for local webui-media cache in MiB (100–102400, default 2048). Oldest files are pruned automatically when exceeded; live.",
             "VOICE_TRANSCRIPT_PROVIDER" => "Voice transcription engine: auto, wechat (built-in), or tencent.",
             "TENCENT_SECRET_ID" | "TENCENT_SECRET_KEY" => "Optional. Credentials for Tencent Cloud ASR.",
             "SEND_TO_WX_MAX_RETRIES" | "SEND_TO_WX_TIMEOUT" => "Network timeout and retry count for sending WeChat messages.",
@@ -425,6 +451,9 @@ fn field_description(key: &str, is_en: bool) -> &'static str {
             "WEBUI_MINI_APP_URL" => "填写 HTTPS 地址后可从 Telegram 菜单打开控制台。",
             "AUTO_DELETE_OLD_MESSAGES" => "定期自动清理超期历史消息。",
             "MESSAGE_RETENTION_DAYS" => "历史消息保留天数（1–3650）。",
+            "WEBUI_AUTO_CACHE_MEDIA" => "纯 WebUI 模式（未启用 Telegram）下自动在后台缓存入站图片、表情、语音和小文件到本地，避免微信 CDN 过期失效，立即生效。",
+            "WEBUI_MEDIA_CACHE_RETENTION_DAYS" => "本地媒体缓存保留天数，超期自动删除（0 表示不按天数清理，默认 30 天），立即生效。",
+            "WEBUI_MEDIA_CACHE_MAX_MB" => "本地 webui-media 缓存总容量上限（100–102400 MiB，默认 2048 MiB），超限时按最旧文件自动淘汰释放空间，立即生效。",
             "VOICE_TRANSCRIPT_PROVIDER" => "语音转写引擎：auto（自动）、wechat（微信自带）或 tencent（腾讯云）。",
             "TENCENT_SECRET_ID" | "TENCENT_SECRET_KEY" => "选填。使用腾讯云语音识别时填写。",
             "SEND_TO_WX_MAX_RETRIES" | "SEND_TO_WX_TIMEOUT" => "发送微信消息的网络超时与连接重试次数。",
@@ -456,6 +485,9 @@ pub(crate) fn is_live_environment_key(key: &str) -> bool {
             | "WEBUI_MINI_APP_URL"
             | "AUTO_DELETE_OLD_MESSAGES"
             | "MESSAGE_RETENTION_DAYS"
+            | "WEBUI_AUTO_CACHE_MEDIA"
+            | "WEBUI_MEDIA_CACHE_RETENTION_DAYS"
+            | "WEBUI_MEDIA_CACHE_MAX_MB"
             | "SEND_TO_TG_MAX_RETRIES"
             | "SEND_TO_TG_RETRY_DELAY"
             | "DEVICE_TYPE"
@@ -483,8 +515,11 @@ pub(crate) fn add_fields(
             .unwrap_or(match key {
                 "AUTO_CREATE_GROUPS"
                 | "WECHAT_CUSTOM_EMOJI_ENABLED"
-                | "AUTO_DOWNLOAD_SMALL_FILE" => "true",
+                | "AUTO_DOWNLOAD_SMALL_FILE"
+                | "WEBUI_AUTO_CACHE_MEDIA" => "true",
                 "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "35",
+                "WEBUI_MEDIA_CACHE_RETENTION_DAYS" => "30",
+                "WEBUI_MEDIA_CACHE_MAX_MB" => "2048",
                 "MODE" => "polling",
                 "DEVICE_TYPE" => "ipad",
                 "TELEGRAM_DISPLAY_MODE" => "auto",
@@ -722,6 +757,27 @@ mod auto_download_small_file_tests {
         let bad_high = json!({"AUTO_DOWNLOAD_SMALL_FILE_MAX_MB": 46});
         assert_eq!(
             patch_environment(&mut env_mut, bad_high.as_object().unwrap()),
+            Err("invalidSetting")
+        );
+
+        assert_eq!(values["WEBUI_AUTO_CACHE_MEDIA"], json!(true));
+        assert_eq!(values["WEBUI_MEDIA_CACHE_RETENTION_DAYS"], json!(30));
+        assert_eq!(values["WEBUI_MEDIA_CACHE_MAX_MB"], json!(2048));
+        let cache_patch = json!({
+            "WEBUI_AUTO_CACHE_MEDIA": false,
+            "WEBUI_MEDIA_CACHE_RETENTION_DAYS": 14,
+            "WEBUI_MEDIA_CACHE_MAX_MB": 1024,
+        });
+        let restart_cache =
+            patch_environment(&mut env_mut, cache_patch.as_object().unwrap()).unwrap();
+        assert!(!restart_cache, "webui media cache settings must be live");
+        assert_eq!(
+            env_mut.get("WEBUI_MEDIA_CACHE_MAX_MB").map(String::as_str),
+            Some("1024")
+        );
+        let bad_cap = json!({"WEBUI_MEDIA_CACHE_MAX_MB": 10});
+        assert_eq!(
+            patch_environment(&mut env_mut, bad_cap.as_object().unwrap()),
             Err("invalidSetting")
         );
     }

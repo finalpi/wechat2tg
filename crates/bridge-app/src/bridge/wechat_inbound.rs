@@ -233,7 +233,16 @@ impl Bridge {
             && (row.revoke_status.as_deref() == Some("revoked")
                 || matches!(
                     row.telegram_status.as_deref(),
-                    Some("synced" | "unknown" | "queued" | "syncing" | "pending" | "failed")
+                    Some(
+                        "synced"
+                            | "unknown"
+                            | "queued"
+                            | "syncing"
+                            | "pending"
+                            | "failed"
+                            | "skipped"
+                            | "excluded"
+                    )
                 ))
         {
             return Ok(());
@@ -517,8 +526,9 @@ impl Bridge {
             return Ok(());
         }
 
-        // Friend verification requests (MsgType=37, conversation_id="fmessage") go directly to the
-        // owner's private chat with an Accept button (never blocked by official-account VerifyFlag!).
+        // Friend verification requests (MsgType=37, conversation_id="fmessage"):
+        // Always persist to KV and notify WebUI so standalone WebUI users can accept/dismiss
+        // friend requests, and also send an interactive Accept card to Telegram when connected.
         if let MessageContent::FriendRequest {
             from_username,
             from_nickname,
@@ -529,33 +539,38 @@ impl Bridge {
             ..
         } = &msg.content
         {
+            let token = self.interactions.lock().await.register_callback(
+                PendingCallbackAction::FriendRequest {
+                    from_username: from_username.clone(),
+                    encrypt_username: encrypt_username.clone(),
+                    ticket: ticket.clone(),
+                    scene: *scene,
+                    nickname: from_nickname.clone(),
+                },
+            );
+            let fr_json = serde_json::json!({
+                "token": token,
+                "fromUsername": from_username,
+                "encryptUsername": encrypt_username,
+                "ticket": ticket,
+                "scene": scene,
+                "nickname": from_nickname,
+                "content": content.trim(),
+                "createdAt": Utc::now().timestamp(),
+            });
+            let _ = self
+                .store
+                .set_kv(&format!("fr-pending:{token}"), &fr_json.to_string())
+                .await;
+            if let Some(ref wui) = self.webui_state {
+                wui.publish_event(WebUiEvent::Contacts);
+            }
             let owner_chat = if self.owner_id() != 0 {
                 self.owner_id()
             } else {
                 rt_cfg.chat_id
             };
             if self.is_telegram_ready() && owner_chat != 0 {
-                let token = self.interactions.lock().await.register_callback(
-                    PendingCallbackAction::FriendRequest {
-                        from_username: from_username.clone(),
-                        encrypt_username: encrypt_username.clone(),
-                        ticket: ticket.clone(),
-                        scene: *scene,
-                        nickname: from_nickname.clone(),
-                    },
-                );
-                // Persist friend request token in KV so Accept button survives restarts (`v6` parity).
-                let fr_json = serde_json::json!({
-                    "fromUsername": from_username,
-                    "encryptUsername": encrypt_username,
-                    "ticket": ticket,
-                    "scene": scene,
-                    "nickname": from_nickname,
-                });
-                let _ = self
-                    .store
-                    .set_kv(&format!("fr-pending:{token}"), &fr_json.to_string())
-                    .await;
                 let hello = if content.trim().is_empty() {
                     "—"
                 } else {
@@ -787,7 +802,13 @@ impl Bridge {
 
         // In standalone WebUI/MCP mode (or while Telegram is reconnecting), inbox persistence,
         // live SSE events, and WeChat-side automations have already completed above.
+        // Background-cache inbound media locally when `WEBUI_AUTO_CACHE_MEDIA` is enabled so
+        // images/stickers/voice/small files remain viewable even after WeChat CDN expires.
         if !self.is_telegram_ready() {
+            if let Some(row_id) = inbox_row_id {
+                self.spawn_standalone_media_cache_if_enabled(self_wxid, &msg, row_id)
+                    .await;
+            }
             return Ok(());
         }
 
@@ -3246,6 +3267,294 @@ impl Bridge {
             return Some(att_id);
         }
         None
+    }
+
+    /// Background-caches inbound images, stickers, voice notes (transcoded to OGG), and small files
+    /// into `webui-media/` when running in standalone WebUI mode (`!is_telegram_ready()`), governed
+    /// by `WEBUI_AUTO_CACHE_MEDIA` (default `true`) and bounded by `WEBUI_MEDIA_CACHE_RETENTION_DAYS`
+    /// / `WEBUI_MEDIA_CACHE_MAX_MB` hourly cleanup.
+    async fn spawn_standalone_media_cache_if_enabled(
+        &self,
+        self_wxid: &str,
+        msg: &CanonicalMessage,
+        row_id: i64,
+    ) {
+        let enabled = bridge_webui::v6_setting(self.store.as_ref(), "WEBUI_AUTO_CACHE_MEDIA")
+            .await
+            .ok()
+            .flatten()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
+        if !enabled {
+            return;
+        }
+        let cacheable = match &msg.content {
+            MessageContent::Image { .. }
+            | MessageContent::Sticker { .. }
+            | MessageContent::Voice { .. } => true,
+            MessageContent::File { total_len, .. } => {
+                let small_ok =
+                    bridge_webui::v6_setting(self.store.as_ref(), "AUTO_DOWNLOAD_SMALL_FILE")
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|v| {
+                            !matches!(
+                                v.trim().to_ascii_lowercase().as_str(),
+                                "0" | "false" | "no" | "off"
+                            )
+                        })
+                        .unwrap_or(true);
+                let max_mb: u64 = bridge_webui::v6_setting(
+                    self.store.as_ref(),
+                    "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB",
+                )
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(35)
+                .clamp(1, 45);
+                small_ok && *total_len > 0 && *total_len <= max_mb * 1024 * 1024
+            }
+            _ => false,
+        };
+        if !cacheable {
+            return;
+        }
+
+        static CACHE_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let sem = Arc::clone(CACHE_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))));
+        let wx = self.wx.clone();
+        let store = Arc::clone(&self.store);
+        let media = self.media.clone();
+        let wui = self.webui_state.clone();
+        let self_wxid = self_wxid.to_string();
+        let msg = msg.clone();
+        tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            let downloaded: Option<(Vec<u8>, String, &'static str)> = match &msg.content {
+                MessageContent::Image {
+                    aes_key,
+                    cdn_url,
+                    hd_url,
+                    thumb_url,
+                    hd_length,
+                    tp_url,
+                    tp_mid_url,
+                    tp_thumb_url,
+                    tp_thumb_aes_key,
+                    tp_auth_key,
+                    length,
+                    ..
+                } => {
+                    let mut raw: Option<Vec<u8>> = None;
+                    if !tp_auth_key.is_empty() {
+                        for (u, k) in [
+                            (tp_url.as_str(), aes_key.as_str()),
+                            (tp_mid_url.as_str(), aes_key.as_str()),
+                            (
+                                tp_thumb_url.as_str(),
+                                if tp_thumb_aes_key.is_empty() {
+                                    aes_key.as_str()
+                                } else {
+                                    tp_thumb_aes_key.as_str()
+                                },
+                            ),
+                        ] {
+                            if !u.is_empty()
+                                && let Ok(b) = wx.download_tp_media(u, tp_auth_key, k, false).await
+                                && !b.is_empty()
+                            {
+                                raw = Some(b);
+                                break;
+                            }
+                        }
+                    }
+                    if raw.is_none() && !aes_key.is_empty() {
+                        for u in [hd_url.as_str(), cdn_url.as_str(), thumb_url.as_str()] {
+                            if !u.is_empty() {
+                                if let Ok(b) = wx.cdn_download_image(&self_wxid, aes_key, u).await
+                                    && !b.is_empty()
+                                {
+                                    raw = Some(b);
+                                    break;
+                                }
+                                if let Ok(b) = wx
+                                    .cdn_download_media(
+                                        &self_wxid,
+                                        2,
+                                        aes_key,
+                                        u,
+                                        (*hd_length).max(*length),
+                                        "",
+                                    )
+                                    .await
+                                    && !b.is_empty()
+                                {
+                                    raw = Some(b);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if raw.is_none() && msg.msg_id > 0 {
+                        let target_len = (*hd_length).max(*length);
+                        if let Ok(b) = wx
+                            .download_image(
+                                &self_wxid,
+                                &msg.conversation_id,
+                                msg.msg_id,
+                                target_len,
+                            )
+                            .await
+                            && !b.is_empty()
+                        {
+                            raw = Some(b);
+                        }
+                    }
+                    raw.map(|b| (b, format!("image-{row_id}.jpg"), "image"))
+                }
+                MessageContent::Sticker {
+                    md5,
+                    cdn_url,
+                    encrypt_url,
+                    aes_key,
+                    tp_url,
+                    tp_auth_key,
+                    extern_url,
+                    thumb_url,
+                    ..
+                } => wx
+                    .download_emoji_candidates(
+                        &self_wxid,
+                        md5,
+                        cdn_url,
+                        encrypt_url,
+                        aes_key,
+                        tp_url,
+                        tp_auth_key,
+                        extern_url,
+                        thumb_url,
+                    )
+                    .await
+                    .ok()
+                    .filter(|b| !b.is_empty())
+                    .map(|b| (b, format!("emoji-{row_id}.gif"), "emoji")),
+                MessageContent::Voice {
+                    buf_id, length, ..
+                } => {
+                    let from_user = if !msg.sender_id.trim().is_empty() {
+                        msg.sender_id.as_str()
+                    } else {
+                        msg.conversation_id.as_str()
+                    };
+                    let raw = match wx
+                        .download_voice(&self_wxid, from_user, msg.msg_id, buf_id, *length)
+                        .await
+                    {
+                        Ok(b) if !b.is_empty() => Some(b),
+                        _ if from_user != msg.conversation_id.as_str() => wx
+                            .download_voice(
+                                &self_wxid,
+                                &msg.conversation_id,
+                                msg.msg_id,
+                                buf_id,
+                                *length,
+                            )
+                            .await
+                            .ok()
+                            .filter(|b| !b.is_empty()),
+                        _ => None,
+                    };
+                    if let Some(raw_voice) = raw
+                        && let Ok(ogg) = media.wechat_voice_to_ogg(&raw_voice).await
+                        && !ogg.is_empty()
+                    {
+                        Some((ogg, format!("voice-{row_id}.ogg"), "voice"))
+                    } else {
+                        None
+                    }
+                }
+                MessageContent::File {
+                    title,
+                    attach_id,
+                    total_len,
+                    cdn_url,
+                    aes_key,
+                    xml,
+                    tp_url,
+                    tp_auth_key,
+                    ..
+                } => {
+                    let mut raw: Option<Vec<u8>> = None;
+                    if !tp_url.is_empty()
+                        && let Ok(b) = wx.download_tp_media(tp_url, tp_auth_key, aes_key, false).await
+                        && !b.is_empty()
+                    {
+                        raw = Some(b);
+                    }
+                    let file_xml = if !xml.trim().is_empty() {
+                        xml.as_str()
+                    } else {
+                        msg.raw_content.as_str()
+                    };
+                    if raw.is_none()
+                        && (!attach_id.is_empty() || !msg.new_msg_id.is_empty())
+                        && let Ok(b) = wx
+                            .download_file_v6(
+                                &self_wxid,
+                                &msg.conversation_id,
+                                msg.msg_id,
+                                &msg.new_msg_id,
+                                file_xml,
+                                attach_id,
+                                *total_len,
+                            )
+                            .await
+                        && !b.is_empty()
+                    {
+                        raw = Some(b);
+                    }
+                    if raw.is_none()
+                        && !aes_key.is_empty()
+                        && !cdn_url.is_empty()
+                        && let Ok(b) = wx
+                            .cdn_download_media(&self_wxid, 8, aes_key, cdn_url, *total_len, "")
+                            .await
+                        && !b.is_empty()
+                    {
+                        raw = Some(b);
+                    }
+                    let fname = if title.trim().is_empty() {
+                        format!("file-{row_id}.bin")
+                    } else {
+                        title.trim().to_string()
+                    };
+                    raw.map(|b| (b, fname, "file"))
+                }
+                _ => None,
+            };
+
+            let Some((bytes, name, kind)) = downloaded else {
+                return;
+            };
+            if let Ok(att_id) =
+                bridge_webui::cache_telegram_media(store.as_ref(), &bytes, &name, kind).await
+                && let Ok(Some(mut row)) = store.get_inbox_message(row_id).await
+            {
+                row.attachment_id = Some(att_id);
+                let _ = store.insert_inbox_message(&row).await;
+                if let Some(wui) = wui {
+                    wui.publish_event(WebUiEvent::Message {
+                        message: Box::new(row),
+                    });
+                }
+            }
+        });
     }
 
     /// Background-hydrates `rooms` / `contacts` metadata on the first message from an unsaved

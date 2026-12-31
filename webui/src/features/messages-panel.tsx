@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {BellOff, CheckSquare, Copy, Forward, Info, Layers, PanelLeftClose, PanelLeftOpen, Pin, Plus, Star, Undo2, Upload, X} from 'lucide-react'
+import {BellOff, CheckSquare, Copy, Forward, Info, Layers, PanelLeftClose, PanelLeftOpen, Pin, Plus, Star, Undo2, Upload, UserPlus, X} from 'lucide-react'
 import {
   CfAiSparkle as Sparkles,
   CfAlert as AlertCircle,
@@ -49,7 +49,7 @@ import {
   type useBrowserNotifications,
 } from '@/lib/browser-notifications'
 import {ApiError} from '@/lib/api'
-import {messagesApi, mergeMessages, messageError, splitConversationPreview, type Contact, type ChatMessage, type MessageStatus, type MessageUpdates, type ContactCategory, type ContactCounts} from '@/lib/messages-api'
+import {messagesApi, mergeMessages, messageError, splitConversationPreview, type Contact, type ChatMessage, type MessageStatus, type MessageUpdates, type ContactCategory, type ContactCounts, type PendingFriendRequest} from '@/lib/messages-api'
 import {cn} from '@/lib/utils'
 import {fillMessageGap} from '@/lib/message-history'
 import {findLoadedMessage, revealMessage, type MessageLocation} from '@/lib/message-location'
@@ -1613,6 +1613,9 @@ export function MessagesPanel({
   const hiddenAtRef = useRef<number>(0)
   const [accountOpen, setAccountOpen] = useState(false)
   const [accountTab, setAccountTab] = useState<'wechat' | 'telegram'>('wechat')
+  const [pendingFriendRequests, setPendingFriendRequests] = useState<PendingFriendRequest[]>([])
+  const [friendReqBusyToken, setFriendReqBusyToken] = useState<string | null>(null)
+  const [friendReqExpanded, setFriendReqExpanded] = useState(false)
   const openAccountDialog = useCallback((nextTab: 'wechat' | 'telegram' = 'wechat') => {
     setAccountTab(nextTab)
     setAccountOpen(true)
@@ -1816,6 +1819,52 @@ export function MessagesPanel({
     return () => {controller.abort(); unsubscribe()}
   }, [token, reload, status?.available, status?.demo, events])
 
+  useEffect(() => {
+    if (status?.demo || (status && !status.available)) {
+      setPendingFriendRequests([])
+      return
+    }
+    const controller = new AbortController()
+    const loadFriendRequests = () => {
+      void messagesApi.friendRequests(token, controller.signal).then(res => {
+        if (controller.signal.aborted) return
+        setPendingFriendRequests(res.requests || [])
+      }).catch(() => undefined)
+    }
+    loadFriendRequests()
+    const unsubscribe = events.subscribe(event => {
+      if (event.event === 'ready' || event.data.type === 'contacts') loadFriendRequests()
+    })
+    return () => {controller.abort(); unsubscribe()}
+  }, [token, reload, status?.available, status?.demo, events])
+
+  const handleFriendRequestAction = useCallback(async (req: PendingFriendRequest, action: 'accept' | 'dismiss') => {
+    if (friendReqBusyToken) return
+    setFriendReqBusyToken(req.token)
+    try {
+      if (action === 'accept') {
+        await messagesApi.acceptFriendRequest(token, req.token)
+        setRefreshFeedback({
+          kind: 'success',
+          message: tr('已通过「{name}」的好友申请', 'Accepted friend request from "{name}"', {name: req.nickname || req.fromUsername}),
+        })
+      } else {
+        await messagesApi.dismissFriendRequest(token, req.token)
+        setRefreshFeedback({
+          kind: 'success',
+          message: tr('已忽略「{name}」的好友申请', 'Dismissed friend request from "{name}"', {name: req.nickname || req.fromUsername}),
+        })
+      }
+      setPendingFriendRequests(prev => prev.filter(item => item.token !== req.token))
+      events.emit({event: 'change', data: {type: 'contacts'}})
+    } catch (e) {
+      onAuthError(e)
+      setRefreshFeedback({kind: 'error', message: messageError(e)})
+    } finally {
+      setFriendReqBusyToken(null)
+    }
+  }, [token, friendReqBusyToken, events, onAuthError])
+
   const handleTogglePin = useCallback((contact: Contact) => {
     setPinnedWxIds(prev => {
       const next = prev.includes(contact.wxId)
@@ -1844,16 +1893,18 @@ export function MessagesPanel({
   }, [selectContact])
 
   const handleCopyWxId = useCallback((contact: Contact) => {
-    void navigator.clipboard?.writeText(contact.wxId).then(() => {
-      setRefreshFeedback({
-        kind: 'success',
-        message: tr('已复制 wxId：{id}', 'Copied wxId: {id}', {id: contact.wxId}),
-      })
-    }).catch(() => {
-      setRefreshFeedback({
-        kind: 'error',
-        message: tr('复制失败，请手动复制。', 'Copy failed. Please copy manually.'),
-      })
+    void copyTextToClipboard(contact.wxId, '').then(ok => {
+      if (ok) {
+        setRefreshFeedback({
+          kind: 'success',
+          message: tr('已复制 wxId：{id}', 'Copied wxId: {id}', {id: contact.wxId}),
+        })
+      } else {
+        setRefreshFeedback({
+          kind: 'error',
+          message: tr('复制失败，请手动复制。', 'Copy failed. Please copy manually.'),
+        })
+      }
     })
   }, [])
 
@@ -3031,6 +3082,63 @@ export function MessagesPanel({
             <Button size="sm" className="h-7 shrink-0 rounded-lg px-2.5 text-xs" onClick={() => openAccountDialog('wechat')}>
               <QrCode className="size-3.5" /> {t('扫码登录', 'Sign In')}
             </Button>
+          </div>
+        )}
+        {!status?.demo && pendingFriendRequests.length > 0 && (
+          <div className="border-b border-border/75 bg-primary/[0.06] px-3 py-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setFriendReqExpanded(prev => !prev)}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+            >
+              <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                <UserPlus className="size-3.5 shrink-0 text-primary" />
+                <span className="truncate">
+                  {t('新的好友申请（{n}）', 'New friend requests ({n})', {n: pendingFriendRequests.length})}
+                </span>
+              </span>
+              <span className="shrink-0 text-[11px] font-medium text-primary">
+                {friendReqExpanded ? t('收起', 'Hide') : t('查看', 'Review')}
+              </span>
+            </button>
+            {friendReqExpanded && (
+              <div className="mt-2 flex max-h-48 flex-col gap-1.5 overflow-y-auto pr-0.5">
+                {pendingFriendRequests.map(req => {
+                  const busyReq = friendReqBusyToken === req.token
+                  return (
+                    <div key={req.token} className="flex flex-col gap-1 rounded-lg border border-border/70 bg-card/90 p-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-foreground">{req.nickname || req.fromUsername}</span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-6 rounded-md px-2 text-[11px]"
+                            disabled={Boolean(friendReqBusyToken) || !status?.wechatOnline || !networkOnline}
+                            onClick={() => void handleFriendRequestAction(req, 'accept')}
+                          >
+                            {busyReq ? <Spinner className="size-3" /> : t('同意', 'Accept')}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 rounded-md px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                            disabled={Boolean(friendReqBusyToken)}
+                            onClick={() => void handleFriendRequestAction(req, 'dismiss')}
+                          >
+                            {t('忽略', 'Dismiss')}
+                          </Button>
+                        </div>
+                      </div>
+                      {req.content && (
+                        <p className="line-clamp-2 break-words text-[11px] text-muted-foreground">{req.content}</p>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
           </div>
         )}
         {(refreshing || refreshFeedback) && <Alert variant={refreshFeedback?.kind==='error'?'destructive':'default'} className="rounded-none border-x-0 py-2" role={refreshFeedback?.kind==='error'?'alert':'status'} aria-label={t('联系人刷新状态', 'Contact refresh status')}><AlertDescription>{refreshing?t('正在刷新列表与数量…', 'Refreshing list and counts…'):refreshFeedback?.message}</AlertDescription></Alert>}

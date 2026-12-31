@@ -689,7 +689,7 @@ function MomentsWorkspace({
               <p>{scope === 'saved' ? t('暂无本地已保存的朋友圈', 'No locally archived moments yet') : t('暂无可见动态', 'No moments available')}</p>
               {scope === 'saved' ? (
                 <p className="text-xs text-muted-foreground/80">
-                  {t('在 Telegram 对应好友窗口发送 /savemoments 归档后，这里即可随时离线浏览文字与照片。', 'Archive a friend’s feed via /savemoments in Telegram to browse posts and photos here anytime.')}
+                  {t('打开好友聊天右上角资料面板点击「归档朋友圈」（或在 Telegram 窗口发送 /savemoments）后，这里即可随时离线浏览文字与照片。', 'Archive a friend’s feed from their chat info drawer in WebUI (or via /savemoments in Telegram) to browse posts and photos here anytime.')}
                 </p>
               ) : (
                 tip && <p className="text-xs text-muted-foreground/80">{tip}</p>

@@ -1,4 +1,5 @@
 import {useEffect, useMemo, useState} from 'react'
+import {copyTextToClipboard} from '@/lib/context-menu'
 import {
   ArrowRight,
   Check,
@@ -592,7 +593,8 @@ export function StructuredRunResultCard({
               size="sm"
               className="h-5 rounded px-1.5 text-[10px]"
               onClick={() => {
-                void navigator.clipboard?.writeText(formattedResponse).then(() => {
+                void copyTextToClipboard(formattedResponse, '').then(ok => {
+                  if (!ok) return
                   setCopiedResp(true)
                   window.setTimeout(() => setCopiedResp(false), 1800)
                 })
@@ -733,7 +735,8 @@ export function WebhookPlaygroundDialog({
   )
 
   const copyValue = (key: string, value: string, label: string) => {
-    void navigator.clipboard?.writeText(value).then(() => {
+    void copyTextToClipboard(value, '').then(ok => {
+      if (!ok) return
       setCopiedKey(key)
       onCopyNotice(label)
       window.setTimeout(() => setCopiedKey(prev => (prev === key ? '' : prev)), 1800)

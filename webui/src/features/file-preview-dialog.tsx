@@ -1,4 +1,5 @@
 import {useEffect, useMemo, useState, type ReactNode} from 'react'
+import {copyTextToClipboard} from '@/lib/context-menu'
 import {
   Check,
   Code2,
@@ -320,13 +321,10 @@ export function FilePreviewDialog({
 
   const handleCopy = async () => {
     if (!copyableText) return
-    try {
-      await navigator.clipboard.writeText(copyableText)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1800)
-    } catch {
-      // Clipboard unavailable
-    }
+    const ok = await copyTextToClipboard(copyableText, '')
+    if (!ok) return
+    setCopied(true)
+    window.setTimeout(() => setCopied(false), 1800)
   }
 
   const badge = getFileBadgeLabel(name, mime)

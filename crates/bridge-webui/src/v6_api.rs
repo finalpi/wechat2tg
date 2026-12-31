@@ -29,6 +29,7 @@ use config::*;
 use contacts::*;
 use groups::*;
 use media::*;
+pub use media::prune_webui_media_cache;
 use message_actions::*;
 use messages::*;
 use red_packets::*;
@@ -108,6 +109,15 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         )
         .route("/contacts/delete", post(handle_contact_delete))
         .route("/contacts/add-from-card", post(handle_contact_add_from_card))
+        .route("/friend-requests", get(handle_friend_requests_list))
+        .route(
+            "/friend-requests/{token}/accept",
+            post(handle_friend_request_accept),
+        )
+        .route(
+            "/friend-requests/{token}/dismiss",
+            post(handle_friend_request_dismiss),
+        )
         .route("/groups/info", get(handle_group_info))
         .route("/groups/members", get(handle_group_members))
         .route("/groups/create", post(handle_group_create))

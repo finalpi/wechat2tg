@@ -1,4 +1,5 @@
 import {useEffect, useState} from 'react'
+import {copyTextToClipboard} from '@/lib/context-menu'
 import {ChevronRight} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
@@ -131,10 +132,10 @@ export function McpPanel({token}: {token: string}) {
     },
   }, null, 2)
   const copySnippet = (text: string, label: string) => {
-    void navigator.clipboard?.writeText(text).then(
-      () => setToast(t('已复制 {label}。', 'Copied {label}.', {label})),
-      () => setError(t('复制失败，请手动复制下方配置。', 'Copy failed. Please copy the JSON below manually.')),
-    )
+    void copyTextToClipboard(text, '').then(ok => {
+      if (ok) setToast(t('已复制 {label}。', 'Copied {label}.', {label}))
+      else setError(t('复制失败，请手动复制下方配置。', 'Copy failed. Please copy the JSON below manually.'))
+    })
   }
 
   return (

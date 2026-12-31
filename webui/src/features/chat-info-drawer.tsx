@@ -1,4 +1,5 @@
 import {useEffect, useState} from 'react'
+import {copyTextToClipboard} from '@/lib/context-menu'
 import {Archive, Lock, Megaphone} from 'lucide-react'
 import {
   CfAdd as Plus,
@@ -139,10 +140,11 @@ export function ChatInfoDrawer({
   }, [token, contact.wxId, contact.name, isManageableGroup, refreshTick, onAuthError])
 
   const copyWxId = () => {
-    void navigator.clipboard?.writeText(contact.wxId).then(() => {
+    void copyTextToClipboard(contact.wxId, '').then(ok => {
+      if (!ok) return
       setCopiedId(true)
       window.setTimeout(() => setCopiedId(false), 1600)
-    }).catch(() => undefined)
+    })
   }
 
   const saveRemark = async (clear = false) => {

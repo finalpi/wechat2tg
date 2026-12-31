@@ -1918,3 +1918,185 @@ pub(super) async fn handle_moments_comment(
     }
 }
 
+fn is_valid_friend_request_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(super) async fn handle_friend_requests_list(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let rows = match state.store.list_kv_prefix("fr-pending:").await {
+        Ok(r) => r,
+        Err(e) => return internal_err(e),
+    };
+    let mut requests: Vec<(i64, Value)> = Vec::new();
+    for (key, raw) in rows {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let token = v
+            .get("token")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| key.strip_prefix("fr-pending:").map(str::to_string))
+            .unwrap_or_default();
+        if !is_valid_friend_request_token(&token) {
+            continue;
+        }
+        let from_username = v
+            .get("fromUsername")
+            .or_else(|| v.get("from_username"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let nickname = v
+            .get("nickname")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let content = v
+            .get("content")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let scene = v.get("scene").and_then(|x| x.as_i64()).unwrap_or(3) as i32;
+        let created_at = v.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(0);
+        requests.push((
+            created_at,
+            json!({
+                "token": token,
+                "fromUsername": from_username,
+                "nickname": if nickname.is_empty() { from_username.clone() } else { nickname },
+                "content": content,
+                "scene": scene,
+                "createdAt": created_at,
+            }),
+        ));
+    }
+    requests.sort_by(|a, b| b.0.cmp(&a.0));
+    let list: Vec<Value> = requests.into_iter().map(|(_, item)| item).collect();
+    Json(json!({ "requests": list })).into_response()
+}
+
+pub(super) async fn handle_friend_request_accept(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let token = token.trim();
+    if !is_valid_friend_request_token(token) {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let kv_key = format!("fr-pending:{token}");
+    let raw = match state.store.get_kv(&kv_key).await {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        Ok(_) => return error(StatusCode::NOT_FOUND, "notFound"),
+        Err(e) => return internal_err(e),
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return error(StatusCode::NOT_FOUND, "notFound");
+    };
+    let encrypt_username = v
+        .get("encryptUsername")
+        .or_else(|| v.get("encrypt_username"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+    let ticket = v
+        .get("ticket")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+    let scene = v.get("scene").and_then(|x| x.as_i64()).unwrap_or(3) as i32;
+    let from_username = v
+        .get("fromUsername")
+        .or_else(|| v.get("from_username"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let nickname = v
+        .get("nickname")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if encrypt_username.is_empty() || ticket.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state
+        .wx
+        .pass_friend_verify(&session.wxid, encrypt_username, ticket, scene)
+        .await
+    {
+        Ok(()) => {
+            let _ = state.store.set_kv(&kv_key, "").await;
+            if !from_username.is_empty()
+                && let Ok(Ok((contacts, _, _))) = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    state
+                        .wx
+                        .get_contact_details_with_ext(&session.wxid, std::slice::from_ref(&from_username)),
+                )
+                .await
+                && !contacts.is_empty()
+            {
+                let _ = state.store.upsert_contacts_batch(&contacts).await;
+            }
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({
+                "ok": true,
+                "wxId": from_username,
+                "nickname": nickname,
+            }))
+            .into_response()
+        }
+        Err(e) => map_group_or_friend_err(e),
+    }
+}
+
+pub(super) async fn handle_friend_request_dismiss(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let token = token.trim();
+    if !is_valid_friend_request_token(token) {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let kv_key = format!("fr-pending:{token}");
+    if let Err(e) = state.store.set_kv(&kv_key, "").await {
+        return internal_err(e);
+    }
+    state.publish_event(WebUiEvent::Contacts);
+    Json(json!({ "ok": true })).into_response()
+}
+

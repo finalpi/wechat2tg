@@ -1289,3 +1289,112 @@ pub(super) async fn fetch_allowed_image_bytes(
     Ok((bytes, ct))
 }
 
+/// Periodically prunes `webui-media/` local cache by retention age (`WEBUI_MEDIA_CACHE_RETENTION_DAYS`,
+/// default 30, 0 = disabled) and total size cap (`WEBUI_MEDIA_CACHE_MAX_MB`, default 2048 MiB,
+/// oldest-first LRU/mtime eviction) plus stale `.part` temp files older than 2 hours.
+pub async fn prune_webui_media_cache(store: &dyn bridge_storage::BridgeStore) -> (usize, u64) {
+    let retention_days: i64 = crate::v6_setting(store, "WEBUI_MEDIA_CACHE_RETENTION_DAYS")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(30)
+        .clamp(0, 3650);
+    let max_mb: u64 = crate::v6_setting(store, "WEBUI_MEDIA_CACHE_MAX_MB")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(2048)
+        .clamp(50, 102400);
+    let max_bytes = max_mb.saturating_mul(1024 * 1024);
+
+    let dir = webui_media_dir();
+    let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+        return (0, 0);
+    };
+
+    let now = std::time::SystemTime::now();
+    let age_cutoff = (retention_days > 0)
+        .then(|| now.checked_sub(std::time::Duration::from_secs(retention_days as u64 * 86400)))
+        .flatten();
+    let part_cutoff = now.checked_sub(std::time::Duration::from_secs(7200));
+
+    let mut entries: Vec<(PathBuf, String, u64, std::time::SystemTime)> = Vec::new();
+    let mut deleted_files = 0usize;
+    let mut freed_bytes = 0u64;
+
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(now);
+        // Clean orphaned `.part` temp files older than 2 hours.
+        if fname.ends_with(".part") {
+            if part_cutoff.is_some_and(|cut| mtime < cut)
+                && tokio::fs::remove_file(&path).await.is_ok()
+            {
+                deleted_files += 1;
+                freed_bytes = freed_bytes.saturating_add(meta.len());
+            }
+            continue;
+        }
+        if !is_strict_media_uuid(&fname) {
+            continue;
+        }
+        entries.push((path, fname, meta.len(), mtime));
+    }
+
+    let mut kept: Vec<(PathBuf, String, u64, std::time::SystemTime)> = Vec::with_capacity(entries.len());
+    let mut total_bytes: u64 = 0;
+
+    for (path, id, size, mtime) in entries {
+        if age_cutoff.is_some_and(|cut| mtime < cut) {
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                deleted_files += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
+                let _ = tokio::fs::remove_file(dir.join(format!("{id}.meta.json"))).await;
+                let _ = tokio::fs::remove_file(dir.join(format!("{id}.thumb.jpg"))).await;
+            }
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(size);
+        kept.push((path, id, size, mtime));
+    }
+
+    if total_bytes > max_bytes {
+        kept.sort_by_key(|(_, _, _, mtime)| *mtime);
+        for (path, id, size, _) in kept {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                deleted_files += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
+                total_bytes = total_bytes.saturating_sub(size);
+                let _ = tokio::fs::remove_file(dir.join(format!("{id}.meta.json"))).await;
+                let _ = tokio::fs::remove_file(dir.join(format!("{id}.thumb.jpg"))).await;
+            }
+        }
+    }
+
+    if deleted_files > 0 {
+        tracing::info!(
+            deleted_files,
+            freed_mb = freed_bytes / (1024 * 1024),
+            remaining_mb = total_bytes / (1024 * 1024),
+            retention_days,
+            max_mb,
+            "webui media cache cleanup finished"
+        );
+    }
+    (deleted_files, freed_bytes)
+}
+

@@ -546,6 +546,18 @@ export const messagesApi = {
       method: 'POST',
       body: JSON.stringify({messageId, ...(greeting.trim() ? {greeting: greeting.trim()} : {})}),
     }),
+  friendRequests: (token: string, signal?: AbortSignal) =>
+    request<{requests: PendingFriendRequest[]}>('/api/friend-requests', token, {signal, cache: 'no-store'}),
+  acceptFriendRequest: (token: string, frToken: string) =>
+    request<{ok: boolean; wxId?: string; nickname?: string}>(`/api/friend-requests/${encodeURIComponent(frToken)}/accept`, token, {
+      method: 'POST',
+      body: '{}',
+    }),
+  dismissFriendRequest: (token: string, frToken: string) =>
+    request<{ok: boolean}>(`/api/friend-requests/${encodeURIComponent(frToken)}/dismiss`, token, {
+      method: 'POST',
+      body: '{}',
+    }),
   wechatAuthStatus: (token: string, signal?: AbortSignal) =>
     request<WechatAuthStatus>('/api/wechat/auth/status', token, {signal, cache: 'no-store'}),
   wechatStartQr: (token: string, options?: {deviceType?: string; force?: boolean}) =>
@@ -867,6 +879,15 @@ const errors: Record<string, [string, string]> = {
   emptyUpload: ['上传的文件为空。', 'Uploaded file is empty.'],
   fileTooLarge: ['表情文件不能超过 5 MB。', 'Sticker cannot exceed 5 MB.'],
 }
+export interface PendingFriendRequest {
+  token: string
+  fromUsername: string
+  nickname: string
+  content: string
+  scene: number
+  createdAt: number
+}
+
 export function messageError(error: unknown) {
   if (error instanceof ApiError) {
     const pair = errors[error.code]

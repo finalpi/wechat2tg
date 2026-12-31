@@ -1,4 +1,5 @@
 import {useEffect, useMemo, useRef, useState} from 'react'
+import {copyTextToClipboard} from '@/lib/context-menu'
 import {
   Check,
   ChevronDown,
@@ -344,7 +345,8 @@ export function AutomationPanel({token}: {token: string}) {
   }
 
   const copyText = (key: string, text: string, label: string) => {
-    void navigator.clipboard?.writeText(text).then(() => {
+    void copyTextToClipboard(text, '').then(ok => {
+      if (!ok) return
       setCopiedKey(key)
       flashNotice(label)
       window.setTimeout(() => setCopiedKey(prev => (prev === key ? '' : prev)), 2000)

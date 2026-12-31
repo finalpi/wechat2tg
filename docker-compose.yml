@@ -29,7 +29,8 @@ services:
     depends_on:
       - wx2tg-server
 
-  # Alternative to the main service. Stop the main service before reusing its WebUI port.
+  # Standalone WebUI + WeChat + MCP + Automation mode (Telegram disabled).
+  # Stop the main service before reusing port 17863.
   # Enable with: docker compose --profile standalone-webui up -d wechat-webui
   wechat-webui:
     build: .
@@ -38,6 +39,7 @@ services:
     entrypoint: ["/usr/local/bin/wechat-webui"]
     env_file: .env
     environment:
+      TG_ENABLED: "false"
       WEBUI_ENABLED: "${WEBUI_ENABLED:-true}"
       WEBUI_HOST: "0.0.0.0"
       WEBUI_PORT: "${WEBUI_PORT:-17863}"

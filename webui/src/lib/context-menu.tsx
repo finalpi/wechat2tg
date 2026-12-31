@@ -95,6 +95,11 @@ export async function copyTextToClipboard(text: string, toastText?: string): Pro
       document.body.appendChild(area)
       area.focus()
       area.select()
+      try {
+        area.setSelectionRange(0, text.length)
+      } catch {
+        // Ignore on browsers that reject setSelectionRange
+      }
       ok = document.execCommand('copy')
       area.remove()
     } catch {

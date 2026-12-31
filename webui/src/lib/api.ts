@@ -30,6 +30,8 @@ export interface ConfigSnapshot {
   envOverridden?: string[]
   restartRequired: boolean
   runtimeAvailable: boolean
+  telegramEnabled?: boolean
+  mode?: string
   demo?: boolean
   startedAt: string
   templateDefaults?: Record<string, string>

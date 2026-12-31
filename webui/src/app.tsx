@@ -223,7 +223,14 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
     return ()=>controller.abort()
   }, [token, onLogout, chatOnly, locale])
 
-  const categories = useMemo(()=>snapshot ? groupSettingsPages(snapshot.groups, locale) : [],[snapshot?.groups, locale])
+  const categories = useMemo(() => {
+    if (!snapshot) return []
+    const hideTelegramGroups = snapshot.telegramEnabled === false || !snapshot.runtimeAvailable
+    const visibleGroups = hideTelegramGroups
+      ? snapshot.groups.filter(g => !['runtime', 'forward', 'templates'].includes(g.id))
+      : snapshot.groups
+    return groupSettingsPages(visibleGroups, locale)
+  }, [snapshot, locale])
   useEffect(() => {
     const allPages = categories.flatMap(c => c.pages)
     if (allPages.length > 0 && !allPages.some(p => p.id === active)) {

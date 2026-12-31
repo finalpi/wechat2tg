@@ -116,6 +116,13 @@ impl AppConfig {
     }
 
     pub fn from_settings(saved: &BTreeMap<String, String>) -> Result<Self> {
+        Self::from_settings_with_tg_override(saved, false)
+    }
+
+    pub fn from_settings_with_tg_override(
+        saved: &BTreeMap<String, String>,
+        force_disable_telegram: bool,
+    ) -> Result<Self> {
         let vars = Values(saved);
 
         let bot_token = vars
@@ -123,11 +130,19 @@ impl AppConfig {
             .unwrap_or_default()
             .trim()
             .to_owned();
-        let tg_enabled = vars.boolean(&["TG_ENABLED"], !bot_token.is_empty());
+        let tg_enabled = if force_disable_telegram {
+            false
+        } else {
+            vars.boolean(&["TG_ENABLED"], !bot_token.is_empty())
+        };
         if tg_enabled && bot_token.is_empty() {
             anyhow::bail!("BOT_TOKEN required in Telegram mode");
         }
-        let webui_enabled = vars.boolean(&["WEBUI_ENABLED"], true);
+        let webui_enabled = if force_disable_telegram {
+            true
+        } else {
+            vars.boolean(&["WEBUI_ENABLED"], true)
+        };
         let webui_host = vars
             .get(&["WEBUI_HOST"])
             .unwrap_or_else(|| "127.0.0.1".into());

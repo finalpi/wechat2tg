@@ -1,4 +1,5 @@
 import {useEffect, useState} from 'react'
+import {copyTextToClipboard} from '@/lib/context-menu'
 import {
   Activity,
   AlertCircle,
@@ -133,10 +134,11 @@ export function SlashCommandDock({
   }, [state])
 
   const copyText = (text: string, idx: number) => {
-    void navigator.clipboard?.writeText(text).then(() => {
+    void copyTextToClipboard(text, '').then(ok => {
+      if (!ok) return
       setCopiedIdx(idx)
       window.setTimeout(() => setCopiedIdx(prev => prev === idx ? null : prev), 1800)
-    }).catch(() => undefined)
+    })
   }
 
   const headerIcon = state.kind === 'ai-reply'

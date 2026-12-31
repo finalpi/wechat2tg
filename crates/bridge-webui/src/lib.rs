@@ -9,7 +9,8 @@ pub use v6_api::forward::{
 };
 pub use v6_api::{
     CachedSticker, StickerRecordParams, cache_telegram_media, extract_source_xml,
-    record_cached_sticker, record_cached_sticker_from_attachment, select_transcript,
+    prune_webui_media_cache, record_cached_sticker, record_cached_sticker_from_attachment,
+    select_transcript,
 };
 mod compat;
 mod tencent_asr;
