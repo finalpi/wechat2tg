@@ -419,6 +419,53 @@ async fn persist_metadata(
     Ok(meta)
 }
 
+/// Streams a disk-cached media file in 64 KiB chunks to compute its exact size, SHA-256 digest,
+/// and 4 KiB header MIME type without loading large files (up to 2 GiB) into RAM.
+async fn persist_metadata_from_file(
+    store: &dyn bridge_storage::BridgeStore,
+    id: &str,
+    path: &std::path::Path,
+    name: &str,
+    kind: &str,
+) -> anyhow::Result<Value> {
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut head = Vec::with_capacity(4096);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        hasher.update(chunk);
+        if head.len() < 4096 {
+            let take = (4096 - head.len()).min(n);
+            head.extend_from_slice(&chunk[..take]);
+        }
+        size = size.saturating_add(n as u64);
+    }
+    anyhow::ensure!(size > 0, "empty media file");
+    let (mime, _) = detect_mime_and_ext(&head, Some(name));
+    let digest = format!("{:x}", hasher.finalize());
+    let meta = json!({"id":id,"name":name,"kind":kind,"mime":mime,"size":size,"digest":digest});
+    store
+        .save_legacy_media(id, name, kind, mime, size as i64, &digest)
+        .await?;
+    if let Err(e) = tokio::fs::write(
+        webui_media_dir().join(format!("{id}.meta.json")),
+        meta.to_string(),
+    )
+    .await
+    {
+        tracing::warn!(%e, "media metadata stored in database only");
+    }
+    Ok(meta)
+}
+
 pub async fn cache_telegram_media(
     store: &dyn bridge_storage::BridgeStore,
     bytes: &[u8],

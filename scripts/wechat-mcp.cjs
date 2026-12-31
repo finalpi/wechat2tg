@@ -8,6 +8,9 @@ const path = require('node:path')
 const os = require('node:os')
 const readline = require('node:readline')
 
+const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
+const DOWNLOAD_TIMEOUT_MS = 600000
+
 async function loadConfig() {
   if (!process.env.WECHAT_MCP_URL) throw new Error('Set WECHAT_MCP_URL')
   const endpoint = new URL(process.env.WECHAT_MCP_URL)
@@ -23,13 +26,13 @@ async function loadConfig() {
   return {endpoint, headers: {Authorization: `Bearer ${token}`}}
 }
 
-async function rpcCall(cfg, payload) {
+async function rpcCall(cfg, payload, timeoutMs = 120000) {
   const res = await fetch(cfg.endpoint, {
     method: 'POST',
     headers: {...cfg.headers, 'Content-Type': 'application/json'},
     body: JSON.stringify(payload),
     redirect: 'error',
-    signal: AbortSignal.timeout(120000),
+    signal: AbortSignal.timeout(timeoutMs),
   })
   if (res.status === 202 || res.status === 204) return null
   const text = await res.text()
@@ -101,12 +104,13 @@ async function handleMessage(cfg, msg) {
 
       const outputPath = args.outputPath
       delete args.outputPath
-      const resp = await rpcCall(cfg, {...msg, params: {...msg.params, arguments: args}})
+      const rpcTimeout = name === 'wechat_download_attachment' ? DOWNLOAD_TIMEOUT_MS : 120000
+      const resp = await rpcCall(cfg, {...msg, params: {...msg.params, arguments: args}}, rpcTimeout)
       if (name !== 'wechat_download_attachment' || resp?.error || resp?.result?.isError) return resp
 
       const textEntry = resp?.result?.content?.find(c => c.type === 'text')
       const file = textEntry ? JSON.parse(textEntry.text) : null
-      if (!file || !/^\/mcp\/media\/[a-zA-Z0-9_-]{8,80}$/.test(file.downloadPath || '') || typeof file.size !== 'number' || file.size < 0 || file.size > 50 * 1024 * 1024) {
+      if (!file || !/^\/mcp\/media\/[a-zA-Z0-9_-]{8,80}$/.test(file.downloadPath || '') || typeof file.size !== 'number' || file.size < 0 || file.size > MAX_DOWNLOAD_BYTES) {
         throw new Error('Invalid download descriptor')
       }
       let localPath = outputPath
@@ -125,14 +129,14 @@ async function handleMessage(cfg, msg) {
         const dl = await fetch(new URL(file.downloadPath, cfg.endpoint), {
           headers: cfg.headers,
           redirect: 'error',
-          signal: AbortSignal.timeout(120000),
+          signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
         })
         if (!dl.ok || !dl.body) throw new Error(`Download failed (${dl.status})`)
         let total = 0
         for await (const chunk of dl.body) {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           total += buf.length
-          if (total > 50 * 1024 * 1024) throw new Error('Download exceeds 50 MiB')
+          if (total > MAX_DOWNLOAD_BYTES) throw new Error('Download exceeds 2 GiB')
           let written = 0
           while (written < buf.length) {
             written += (await dest.write(buf, written, buf.length - written)).bytesWritten

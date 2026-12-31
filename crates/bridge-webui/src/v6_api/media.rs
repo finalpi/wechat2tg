@@ -1,5 +1,21 @@
 use super::*;
 
+/// Maximum single-file download size for disk-streamed WebUI & MCP attachment downloads (2 GiB).
+const MAX_STREAMING_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+async fn read_file_head_and_len(path: &std::path::Path) -> Option<(Vec<u8>, u64)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let len = file.metadata().await.ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let mut head = vec![0u8; len.min(4096) as usize];
+    file.read_exact(&mut head).await.ok()?;
+    Some((head, len))
+}
+
 pub(super) fn webui_media_dir() -> PathBuf {
     let storage_root = std::env::var("STORAGE_DIR")
         .ok()
@@ -584,6 +600,148 @@ pub(super) fn extract_xml_attr(xml: &str, attr: &str) -> String {
     String::new()
 }
 
+/// Disk-streamed on-demand WeChat file download for WebUI & MCP (`<= 2 GiB`, zero full-file RAM buffer).
+async fn try_stream_inbox_file_to_disk(state: &WebUiState, msg: &InboxMessage) -> Option<Value> {
+    use tokio::io::AsyncWriteExt;
+
+    let session = state.store.get_session().await.ok()??;
+    let src_str = msg.source.as_deref()?;
+    let src: Value = serde_json::from_str(src_str).unwrap_or(Value::Null);
+    let xml = extract_source_xml(Some(src_str))?;
+    let app = bridge_core::parse_app_msg(&xml)?;
+    if app.total_len > MAX_STREAMING_DOWNLOAD_BYTES {
+        return None;
+    }
+    let raw_msg_id = src
+        .get("MsgId")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .unwrap_or(0);
+
+    let dir = webui_media_dir();
+    tokio::fs::create_dir_all(&dir).await.ok()?;
+    let att_id = uuid::Uuid::new_v4().to_string();
+    let part_path = dir.join(format!("{att_id}.part"));
+    let final_path = dir.join(&att_id);
+
+    let mut ok = false;
+    if !app.tp_url.is_empty()
+        && let Ok(n) = state
+            .wx
+            .download_tp_media_to_file(&app.tp_url, &app.tp_auth_key, &app.aes_key, false, &part_path)
+            .await
+        && n > 0
+    {
+        ok = true;
+    }
+    if !ok && (!app.attach_id.is_empty() || msg.remote_id.is_some()) {
+        if let Ok(n) = state
+            .wx
+            .download_file_message_to_file(
+                &session.wxid,
+                &msg.wxid,
+                raw_msg_id,
+                msg.remote_id.as_deref().unwrap_or(""),
+                &xml,
+                &part_path,
+            )
+            .await
+            && n > 0
+        {
+            ok = true;
+        }
+        if !ok && !app.attach_id.is_empty() {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            if let Ok(mut file) = tokio::fs::File::create(&part_path).await {
+                let res = state
+                    .wx
+                    .stream_attachment_with_meta(
+                        &session.wxid,
+                        &msg.wxid,
+                        msg.remote_id.as_deref().unwrap_or(""),
+                        &app.attach_id,
+                        app.total_len,
+                        &mut file,
+                    )
+                    .await;
+                if res.is_ok()
+                    && file.flush().await.is_ok()
+                    && tokio::fs::metadata(&part_path)
+                        .await
+                        .is_ok_and(|m| m.len() > 0)
+                {
+                    ok = true;
+                }
+            }
+        }
+    }
+    if !ok && !app.aes_key.is_empty() && !app.cdn_attach_url.is_empty() {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        if let Ok(n) = state
+            .wx
+            .cdn_download_record_item_to_file(
+                &session.wxid,
+                8,
+                &app.aes_key,
+                &app.cdn_attach_url,
+                "",
+                app.total_len,
+                &app.md5,
+                &part_path,
+                MAX_STREAMING_DOWNLOAD_BYTES,
+            )
+            .await
+            && n > 0
+        {
+            ok = true;
+        }
+    }
+
+    if !ok {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return None;
+    }
+    if tokio::fs::rename(&part_path, &final_path).await.is_err() {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return None;
+    }
+
+    let name = if app.title.trim().is_empty() {
+        format!("file-{}.bin", msg.id)
+    } else {
+        app.title
+    };
+    let meta = match persist_metadata_from_file(
+        state.store.as_ref(),
+        &att_id,
+        &final_path,
+        &name,
+        "file",
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&final_path).await;
+            return None;
+        }
+    };
+
+    let mut updated = msg.clone();
+    updated.attachment_id = Some(att_id.clone());
+    let _ = state.store.insert_inbox_message(&updated).await;
+
+    Some(json!({
+        "id": att_id,
+        "name": name,
+        "kind": "file",
+        "mime": meta["mime"],
+        "size": meta["size"],
+    }))
+}
+
 pub(super) async fn handle_media_message(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -613,7 +771,7 @@ pub(super) async fn handle_media_message(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         && let Some(candidate) = resolve_media_file(att_id)
-        && let Ok(bytes) = tokio::fs::read(&candidate).await
+        && let Some((head, size)) = read_file_head_and_len(&candidate).await
     {
         let meta = read_media_meta(&state, att_id).await;
         let details_title = msg
@@ -629,28 +787,35 @@ pub(super) async fn handle_media_message(
                 (!msg.body.trim().is_empty() && !msg.body.starts_with('['))
                     .then(|| msg.body.clone())
             });
-        let (mime, ext) = detect_mime_and_ext(&bytes, hint_name.as_deref());
+        let (mime, ext) = detect_mime_and_ext(&head, hint_name.as_deref());
         let name = hint_name.unwrap_or_else(|| format!("{kind}-{id}.{ext}"));
         return Json(json!({
             "id": att_id,
             "name": name,
             "kind": kind,
             "mime": mime,
-            "size": bytes.len(),
+            "size": size,
         }))
         .into_response();
     }
 
-    // Enforce `v6:media.ts:11` (`MAX_DOWNLOAD_BYTES = 256 MiB`) -> HTTP 413 `downloadTooLarge`.
+    // Enforce streaming cap (`MAX_STREAMING_DOWNLOAD_BYTES = 2 GiB`) -> HTTP 413 `downloadTooLarge`.
     if msg.msg_type.as_deref() == Some("file")
         && let Some(xml) = extract_source_xml(msg.source.as_deref())
         && let Some(app) = bridge_core::parse_app_msg(&xml)
-        && app.total_len > 256 * 1024 * 1024
+        && app.total_len > MAX_STREAMING_DOWNLOAD_BYTES
     {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "downloadTooLarge");
     }
 
-    // On-demand fallback download from wx2tg-server via stored `source` XML!
+    // Stream WeChat file messages directly to disk (supports large files up to 2 GiB with ~64 KiB RAM).
+    if msg.msg_type.as_deref() == Some("file")
+        && let Some(meta) = try_stream_inbox_file_to_disk(&state, &msg).await
+    {
+        return Json(meta).into_response();
+    }
+
+    // On-demand fallback download from wx2tg-server via stored `source` XML for images/videos/voice/etc.
     if let Some((att_id, bytes, name)) = try_download_inbox_media_on_demand(&state, &msg).await {
         let (mime, _) = detect_mime_and_ext(&bytes, Some(&name));
         return Json(json!({
@@ -855,8 +1020,8 @@ pub(super) async fn handle_media_transcript(
         )
             .into_response();
     };
-    // Enforce `v6:messages.ts:254` (`MAX_DOWNLOAD_BYTES = 256 MiB`) before downloading into RAM.
-    if att.data_len > 256 * 1024 * 1024 {
+    // Enforce streaming cap (`MAX_STREAMING_DOWNLOAD_BYTES = 2 GiB`) before downloading.
+    if att.data_len > MAX_STREAMING_DOWNLOAD_BYTES {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "downloadTooLarge");
     }
 
@@ -872,16 +1037,15 @@ pub(super) async fn handle_media_transcript(
         &digest_hex[20..32]
     );
     if let Some(existing) = resolve_media_file(&safe_key)
-        && let Ok(bytes) = tokio::fs::read(&existing).await
-        && !bytes.is_empty()
+        && let Some((head, size)) = read_file_head_and_len(&existing).await
     {
-        let (mime, _) = detect_mime_and_ext(&bytes, Some(&att.file_name));
+        let (mime, _) = detect_mime_and_ext(&head, Some(&att.file_name));
         return Json(json!({
             "id": safe_key,
             "name": att.file_name,
             "kind": att.kind,
             "mime": mime,
-            "size": bytes.len(),
+            "size": size,
         }))
         .into_response();
     }
@@ -891,7 +1055,64 @@ pub(super) async fn handle_media_transcript(
         Err(resp) => return resp,
     };
 
-    let downloaded = if att.kind == "emoji" {
+    if att.kind != "emoji" {
+        let data_type = match att.kind.as_str() {
+            "image" => 2,
+            "video" => 4,
+            _ => 8,
+        };
+        let dir = webui_media_dir();
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let part_path = dir.join(format!("{safe_key}.{}.part", uuid::Uuid::new_v4()));
+        let final_path = dir.join(&safe_key);
+        let streamed = state
+            .wx
+            .cdn_download_record_item_to_file(
+                &session.wxid,
+                data_type,
+                &att.cdn_key,
+                &att.cdn_url,
+                &att.data_id,
+                att.data_len,
+                &att.full_md5,
+                &part_path,
+                MAX_STREAMING_DOWNLOAD_BYTES,
+            )
+            .await;
+        if !matches!(streamed, Ok(n) if n > 0) {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "mediaMissing" })),
+            )
+                .into_response();
+        }
+        if tokio::fs::rename(&part_path, &final_path).await.is_err() {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "mediaMissing" })),
+            )
+                .into_response();
+        }
+        return match persist_metadata_from_file(
+            state.store.as_ref(),
+            &safe_key,
+            &final_path,
+            &att.file_name,
+            &att.kind,
+        )
+        .await
+        {
+            Ok(meta) => Json(meta).into_response(),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&final_path).await;
+                internal_err(e)
+            }
+        };
+    }
+
+    let downloaded = {
         let cdn_res = if !att.cdn_key.is_empty()
             && !att.cdn_url.is_empty()
             && !att.cdn_url.starts_with("http://")
@@ -933,24 +1154,6 @@ pub(super) async fn handle_media_transcript(
                     .await
             }
         }
-    } else {
-        let data_type = match att.kind.as_str() {
-            "image" => 2,
-            "video" => 4,
-            _ => 8,
-        };
-        state
-            .wx
-            .cdn_download_record_item(
-                &session.wxid,
-                data_type,
-                &att.cdn_key,
-                &att.cdn_url,
-                &att.data_id,
-                att.data_len,
-                &att.full_md5,
-            )
-            .await
     };
     let Ok(bytes) = downloaded else {
         return (
