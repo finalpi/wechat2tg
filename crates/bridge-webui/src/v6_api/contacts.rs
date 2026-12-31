@@ -1989,7 +1989,7 @@ pub(super) async fn handle_friend_requests_list(
             }),
         ));
     }
-    requests.sort_by(|a, b| b.0.cmp(&a.0));
+    requests.sort_by_key(|a| std::cmp::Reverse(a.0));
     let list: Vec<Value> = requests.into_iter().map(|(_, item)| item).collect();
     Json(json!({ "requests": list })).into_response()
 }
