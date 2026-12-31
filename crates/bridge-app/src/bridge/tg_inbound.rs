@@ -1581,6 +1581,7 @@ impl Bridge {
                 .text
                 .as_deref()
                 .is_some_and(|t| t.trim().starts_with('/'))
+            && self.is_wechat_bridge_forward_origin(&msg).await
         {
             self.enqueue_tg_forward(msg, binding, wxid).await;
             return;

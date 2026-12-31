@@ -268,7 +268,133 @@ fn summarize_tg_batch(messages: &[TgMessage], en: bool) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardOriginCheck {
+    BridgeOrigin,
+    CheckChat { chat_id: i64, message_id: Option<i64> },
+    Unrelated,
+}
+
+fn classify_tg_forward_origin(msg: &TgMessage, bot_id: i64, owner_id: i64) -> ForwardOriginCheck {
+    if !msg.is_forwarded() {
+        return ForwardOriginCheck::Unrelated;
+    }
+    let owner_names_match = |candidate: &str| -> bool {
+        let cand = candidate.trim();
+        if cand.is_empty() {
+            return false;
+        }
+        if let Some(from) = msg.from.as_ref() {
+            if let Some(full) = super::tg_inbound::format_tg_user_display_name(from)
+                && full.trim() == cand
+            {
+                return true;
+            }
+            if from.first_name.trim() == cand {
+                return true;
+            }
+        }
+        false
+    };
+
+    if let Some(origin) = msg.forward_origin.as_ref() {
+        return match origin {
+            telegram::TgMessageOrigin::User { sender_user, .. } => {
+                if sender_user.id == bot_id || (owner_id > 0 && sender_user.id == owner_id) {
+                    ForwardOriginCheck::BridgeOrigin
+                } else {
+                    ForwardOriginCheck::Unrelated
+                }
+            }
+            telegram::TgMessageOrigin::HiddenUser {
+                sender_user_name, ..
+            } => {
+                if owner_names_match(sender_user_name) {
+                    ForwardOriginCheck::BridgeOrigin
+                } else {
+                    ForwardOriginCheck::Unrelated
+                }
+            }
+            telegram::TgMessageOrigin::Channel {
+                chat, message_id, ..
+            } => ForwardOriginCheck::CheckChat {
+                chat_id: chat.id,
+                message_id: (*message_id).filter(|id| *id > 0),
+            },
+            telegram::TgMessageOrigin::Chat { sender_chat, .. } => ForwardOriginCheck::CheckChat {
+                chat_id: sender_chat.id,
+                message_id: None,
+            },
+        };
+    }
+
+    if let Some(chat) = msg.forward_from_chat.as_ref() {
+        return ForwardOriginCheck::CheckChat {
+            chat_id: chat.id,
+            message_id: msg.forward_from_message_id.filter(|id| *id > 0),
+        };
+    }
+    if let Some(u) = msg.forward_from.as_ref() {
+        return if u.id == bot_id || (owner_id > 0 && u.id == owner_id) {
+            ForwardOriginCheck::BridgeOrigin
+        } else {
+            ForwardOriginCheck::Unrelated
+        };
+    }
+    if let Some(name) = msg.forward_sender_name.as_deref() {
+        return if owner_names_match(name) {
+            ForwardOriginCheck::BridgeOrigin
+        } else {
+            ForwardOriginCheck::Unrelated
+        };
+    }
+    ForwardOriginCheck::Unrelated
+}
+
 impl Bridge {
+    /// Returns `true` only when a forwarded Telegram message actually originates from a
+    /// WeChat-bridged conversation (our bot, the owner's own messages, a tracked `message_link`,
+    /// or a bound Telegram chat / managed forum). Messages forwarded from unrelated Telegram
+    /// channels, groups, or third-party users return `false` so they bypass the WeChat
+    /// merge-forward confirmation pipeline and send normally.
+    pub(super) async fn is_wechat_bridge_forward_origin(&self, msg: &TgMessage) -> bool {
+        match classify_tg_forward_origin(msg, self.bot_id, self.owner_id()) {
+            ForwardOriginCheck::BridgeOrigin => true,
+            ForwardOriginCheck::Unrelated => false,
+            ForwardOriginCheck::CheckChat {
+                chat_id,
+                message_id,
+            } => {
+                if let Some(mid) = message_id
+                    && self
+                        .store
+                        .find_link_by_tg(chat_id, mid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return true;
+                }
+                if self
+                    .store
+                    .get_binding_by_tg(chat_id, None)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return true;
+                }
+                self.store
+                    .managed_forum_ids()
+                    .await
+                    .ok()
+                    .is_some_and(|ids| ids.contains(&chat_id))
+            }
+        }
+    }
+
     /// Buffers owner-forwarded Telegram messages in a bound chat/topic for a short debounce
     /// window (`950ms`). Single forwards execute immediately (with zero-upload WeChat fast-paths);
     /// multi-message forwards display a confirmation card (`Merged` / `One by One` / `Cancel`).
@@ -2236,5 +2362,100 @@ mod tests {
         assert!(summary.contains("2"));
         assert!(summary.contains("1 文字"));
         assert!(summary.contains("1 图片"));
+    }
+
+    #[test]
+    fn classifies_unrelated_channel_and_user_forwards_outside_bridge() {
+        let bot_id = 1001;
+        let owner_id = 2002;
+
+        let channel_msg: TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 10, "date": 100,
+            "chat": {"id": -100999, "type": "supergroup"},
+            "from": {"id": owner_id, "is_bot": false, "first_name": "ShadowHeart"},
+            "forward_origin": {
+                "type": "channel",
+                "date": 90,
+                "chat": {"id": -100888, "type": "channel", "title": "Tech News"},
+                "message_id": 55
+            },
+            "text": "news post"
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_tg_forward_origin(&channel_msg, bot_id, owner_id),
+            ForwardOriginCheck::CheckChat {
+                chat_id: -100888,
+                message_id: Some(55)
+            }
+        );
+
+        let third_party_user: TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 11, "date": 100,
+            "chat": {"id": -100999, "type": "supergroup"},
+            "from": {"id": owner_id, "is_bot": false, "first_name": "ShadowHeart"},
+            "forward_origin": {
+                "type": "user",
+                "date": 90,
+                "sender_user": {"id": 9999, "is_bot": false, "first_name": "Stranger"}
+            },
+            "text": "hello"
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_tg_forward_origin(&third_party_user, bot_id, owner_id),
+            ForwardOriginCheck::Unrelated
+        );
+
+        let bot_origin: TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 12, "date": 100,
+            "chat": {"id": -100999, "type": "supergroup"},
+            "from": {"id": owner_id, "is_bot": false, "first_name": "ShadowHeart"},
+            "forward_origin": {
+                "type": "user",
+                "date": 90,
+                "sender_user": {"id": bot_id, "is_bot": true, "first_name": "Wechat"}
+            },
+            "text": "wechat msg"
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_tg_forward_origin(&bot_origin, bot_id, owner_id),
+            ForwardOriginCheck::BridgeOrigin
+        );
+
+        let owner_hidden: TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 13, "date": 100,
+            "chat": {"id": -100999, "type": "supergroup"},
+            "from": {"id": owner_id, "is_bot": false, "first_name": "ShadowHeart"},
+            "forward_origin": {
+                "type": "hidden_user",
+                "date": 90,
+                "sender_user_name": "ShadowHeart"
+            },
+            "text": "my own msg"
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_tg_forward_origin(&owner_hidden, bot_id, owner_id),
+            ForwardOriginCheck::BridgeOrigin
+        );
+
+        let stranger_hidden: TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 14, "date": 100,
+            "chat": {"id": -100999, "type": "supergroup"},
+            "from": {"id": owner_id, "is_bot": false, "first_name": "ShadowHeart"},
+            "forward_origin": {
+                "type": "hidden_user",
+                "date": 90,
+                "sender_user_name": "Someone Else"
+            },
+            "text": "stranger msg"
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_tg_forward_origin(&stranger_hidden, bot_id, owner_id),
+            ForwardOriginCheck::Unrelated
+        );
     }
 }
