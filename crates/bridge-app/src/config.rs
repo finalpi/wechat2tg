@@ -115,10 +115,6 @@ impl AppConfig {
         }
     }
 
-    pub fn from_settings(saved: &BTreeMap<String, String>) -> Result<Self> {
-        Self::from_settings_with_tg_override(saved, false)
-    }
-
     pub fn from_settings_with_tg_override(
         saved: &BTreeMap<String, String>,
         force_disable_telegram: bool,
