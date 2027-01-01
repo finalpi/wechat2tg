@@ -10,6 +10,7 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
       - 'LICENSE'
       - '.gitignore'
 

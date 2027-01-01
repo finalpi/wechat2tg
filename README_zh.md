@@ -35,7 +35,7 @@
 
 推荐使用重点维护的 iPad 或 Mac 协议（支持通过 `WECHAT_IOS_PROTOCOL_PRESET` / `WECHAT_MAC_PROTOCOL_PRESET` 切换客户端版本预设），但无法保证所有账号都能成功登录。如果微信更新策略导致登录被拒，请尝试切换新版预设或等待服务端更新；更换 Telegram 凭证无法解决微信侧拒登问题。
 
-如遇登录失败，欢迎提交 [微信登录失败统计](https://github.com/finalpi/wechat2tg/issues/new?template=wechat-login.yml)，写明**主力设备型号和微信准确版本**、`DEVICE_TYPE`、`wx2tg-server` 具体版本、`rs-v6` 镜像摘要/提交号及卡在哪一步。切勿公开账号、凭证、二维码或原始日志。
+如遇登录失败，欢迎提交 [微信登录失败统计](https://github.com/finalpi/wechat2tg/issues/new?template=wechat-login.yml)，写明**主力设备型号和微信准确版本**、账号区域、`DEVICE_TYPE` 与协议版本预设、`wx2tg-server` 具体版本、`rs-v6` 镜像摘要/提交号及卡在哪一步。切勿公开账号、凭证、二维码或原始日志。
 
 ### 主要功能
 

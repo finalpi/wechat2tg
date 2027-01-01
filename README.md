@@ -35,7 +35,7 @@ Recommended server image: **`finalpi/wx2tg-server:v6-latest`** (`v6.0.44+`). Com
 
 The iPad and Mac protocols are the recommended and actively maintained options, not a guarantee. If a WeChat protocol change causes login rejection, try switching to a newer preset or wait for a `wx2tg-server` update; changing Telegram credentials will not fix a WeChat-side rejection.
 
-If you cannot sign in, please submit a [WeChat login compatibility report](https://github.com/finalpi/wechat2tg/issues/new?template=wechat-login.yml). Include the **device model and exact WeChat version on your main device**, `DEVICE_TYPE`, exact `wx2tg-server` version, `rs-v6` image digest/commit, and where login stopped. Never post credentials, QR codes, or raw logs.
+If you cannot sign in, please submit a [WeChat login compatibility report](https://github.com/finalpi/wechat2tg/issues/new?template=wechat-login.yml). Include the **device model and exact WeChat version on your main device**, account region, `DEVICE_TYPE` & protocol preset, exact `wx2tg-server` version, `rs-v6` image digest/commit, and where login stopped. Never post credentials, QR codes, or raw logs.
 
 ### Main features
 

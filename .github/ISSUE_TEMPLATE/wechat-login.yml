@@ -1,0 +1,148 @@
+name: 微信登录失败统计 / WeChat login compatibility
+description: >-
+  记录微信登录失败的设备、微信版本、账号区域、协议与预设版本。
+  Report the device, WeChat version, account region, protocol, and preset when login fails.
+title: "[WeChat login] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        此表用于收集微信登录失败的兼容性数据，不保证所有账号都能修复。
+
+        **提交前请先确认（尤其是 `ret=-106`「你的应用版本过低」）：**
+        1. 将 `wx2tg-server` 升级到最新 `finalpi/wx2tg-server:v6-latest`（推荐 `v6.0.44+`）。
+        2. 尝试切换新版协议预设：`WECHAT_IOS_PROTOCOL_PRESET=8.0.81`（iPad），或切换为 `DEVICE_TYPE=mac` + `WECHAT_MAC_PROTOCOL_PRESET=4.2.1`（Mac），并通过 `curl http://127.0.0.1:8058/api/Tools/ProtocolVersion` 确认生效，随后使用 `/login force`（或 WebUI 强制重新扫码）重新初始化登录。详见 [README 常见问题](https://github.com/finalpi/wechat2tg/blob/rs-v6/README_zh.md#%E7%99%BB%E5%BD%95%E6%8F%90%E7%A4%BA--106%E4%BD%A0%E7%9A%84%E5%BA%94%E7%94%A8%E7%89%88%E6%9C%AC%E8%BF%87%E4%BD%8E%E6%80%8E%E4%B9%88%E5%8A%9E)。
+        3. 下方「主力设备」请填写**平时使用该微信账号的手机/平板**，不要填写部署主机或 `DEVICE_TYPE`。
+        4. 若启用了 Telegram 桥接，在微信二维码出现前提示输入 Telegram 验证码或两步验证密码属于正常的 Telegram 登录流程，并非微信登录失败（纯 WebUI 模式不经过 Telegram）。
+
+        Before submitting (especially for `ret=-106`): upgrade `wx2tg-server` to `v6-latest` (`v6.0.44+`), try switching protocol presets (`WECHAT_IOS_PROTOCOL_PRESET=8.0.81` or `DEVICE_TYPE=mac` + `WECHAT_MAC_PROTOCOL_PRESET=4.2.1`), verify via `/api/Tools/ProtocolVersion`, and re-scan with `/login force` (or fresh QR in WebUI). Report the **device you normally use with this WeChat account**, not the deployment host or `DEVICE_TYPE`.
+
+        > **这是公开 Issue / This issue is public.**
+        > 请勿上传或泄露：`wxid`、手机号、Telegram `bot_id` / `username` / `user_id`、验证码、密码、Token、API Hash、登录二维码、会话文件、`.env` 或未脱敏的完整日志。
+        > Do not post `wxid`, phone numbers, Telegram `bot_id` / `username` / `user_id`, codes, passwords, tokens, API hashes, login QR codes, session files, `.env`, or unredacted logs.
+  - type: dropdown
+    id: primary-platform
+    attributes:
+      label: 主力设备平台 / Main device platform
+      options:
+        - iPhone (iOS)
+        - Android phone / 安卓手机
+        - iPad (iPadOS)
+        - Android tablet / 安卓平板
+        - Other or unknown / 其他或不清楚
+    validations:
+      required: true
+  - type: input
+    id: primary-device
+    attributes:
+      label: 主力设备型号与系统版本 / Main device model & OS
+      description: >-
+        填写主力设备的型号和系统版本（如知道），不要填写部署主机、序列号或设备 ID。
+        Model and OS version of your main device if known. No host machine, serial numbers, or device IDs.
+      placeholder: "iPhone 16 (iOS 18.6) / Pixel 9 (Android 15)"
+    validations:
+      required: true
+  - type: input
+    id: wechat-version
+    attributes:
+      label: 主力设备的微信准确版本 / Exact WeChat version on main device
+      description: >-
+        请查看微信「我 → 设置 → 关于微信」里的准确版本号，不要只填「最新版」；查不到请填「未知」。
+        Enter the exact version from WeChat's About page (do not just write "latest"), or "unknown".
+      placeholder: "8.0.xx"
+    validations:
+      required: true
+  - type: dropdown
+    id: account-region
+    attributes:
+      label: 微信账号区域 / WeChat account region
+      description: >-
+        不需要填写手机号或具体国家；日志中出现 ret=-301 重定向到 sgshort.wechat.com 等海外域名通常表示海外/国际版账号。
+        No phone number needed; logs redirecting via ret=-301 to sgshort.wechat.com usually indicate an international WeChat account.
+      options:
+        - 中国大陆微信（Weixin / +86） / Mainland China Weixin (+86)
+        - 海外或国际版 WeChat（非 +86，如 sgshort.wechat.com） / International WeChat (non-+86)
+        - 其他或不清楚 / Other or unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: 本次尝试的登录协议 / Selected DEVICE_TYPE (WX_DEVICE_TYPE)
+      description: >-
+        填写失败时使用的协议值；目前重点维护 ipad 和 mac，win 存在封号风险请勿使用。
+        Report the protocol value used when login failed. ipad and mac are actively maintained; do not use win.
+      options:
+        - ipad（推荐 / recommended）
+        - mac（推荐 / recommended）
+        - ipadX
+        - pad
+        - car
+        - win（高风险不推荐 / high risk）
+        - Other or unknown / 其他或不清楚
+    validations:
+      required: true
+  - type: input
+    id: protocol-preset
+    attributes:
+      label: 生效的协议版本预设 / Active protocol version preset
+      description: >-
+        填写 WECHAT_IOS_PROTOCOL_PRESET / WECHAT_MAC_PROTOCOL_PRESET 或 curl http://127.0.0.1:8058/api/Tools/ProtocolVersion 返回的版本；未手动配置请填「默认」。
+        Enter your WECHAT_IOS_PROTOCOL_PRESET / WECHAT_MAC_PROTOCOL_PRESET value (or /api/Tools/ProtocolVersion output), or "default".
+      placeholder: "iPad: 8.0.81 / Mac: 4.2.1 / 默认"
+    validations:
+      required: true
+  - type: input
+    id: server-version
+    attributes:
+      label: 微信服务端（wx2tg-server）具体版本 / Exact wx2tg-server version
+      description: >-
+        可从 wx2tg-server 启动日志的 build info 行复制完整版本和 commit；若使用 v6-latest 等滚动标签，请附镜像摘要或构建提交，不要只填 latest。
+        Copy the build info version & commit from wx2tg-server startup logs. For rolling tags like v6-latest, include the image digest or commit.
+      placeholder: "v6.0.45 (commit 92c65e4c...)"
+    validations:
+      required: true
+  - type: input
+    id: bot-version
+    attributes:
+      label: wechat2tg 版本与登录入口 / wechat2tg version & login entry
+      description: >-
+        填写 wechat2tg 具体版本（如使用 rs-v6 / rs-latest / latest 请附镜像摘要或提交号），以及登录入口（WebUI 或 Telegram /login / /login force）。
+        Enter the exact wechat2tg version (or image digest/commit for rolling tags) and whether you logged in via WebUI or Telegram /login (/login force).
+      placeholder: "rs-v6.2.0 / WebUI 或 Telegram /login force"
+    validations:
+      required: true
+  - type: dropdown
+    id: login-stage
+    attributes:
+      label: 微信登录卡在哪一步？ / Where did WeChat login fail?
+      options:
+        - 不显示微信二维码 / WeChat QR code did not appear
+        - 微信扫码后手机端直接报错 / WeChat showed an error on phone after scanning
+        - 手机确认登录后服务端报错（如 ret=-106）或超时 / Confirmed on phone, server rejected (e.g. ret=-106) or timed out
+        - 已登录但心跳失败、很快退出或旧会话无法恢复 / Logged in, but heartbeat failed, dropped quickly, or session could not restore
+        - 其他或不清楚 / Other or unknown
+    validations:
+      required: true
+  - type: textarea
+    id: observed-result
+    attributes:
+      label: 发生了什么？（仅粘贴脱敏后的关键报错） / What happened? (redacted error snippet only)
+      description: >-
+        请写明：1）首次登录还是旧会话失效；2）主力设备微信是否正常；3）是否已尝试 /login force 或切换 ipad/mac 与新版预设；4）部署主机地区/是否使用微信代理；5）脱敏后的关键错误码/日志片段（勿粘整段未脱敏日志）。
+        Include: (1) first login vs lost session, (2) whether WeChat still works on your main device, (3) whether you tried /login force and switching preset/protocol, (4) server region/proxy if relevant, and (5) redacted key error lines only.
+    validations:
+      required: true
+  - type: checkboxes
+    id: public-report
+    attributes:
+      label: 提交前检查 / Before submitting
+      options:
+        - label: >-
+            我已移除或脱敏所有隐私与账号标识信息（包括 wxid、手机号、Telegram bot_id / username / user_id、Token、二维码、.env 等）。
+            I removed or redacted all credentials and account-identifying information.
+          required: true
+        - label: >-
+            如遇 ret=-106，我已升级至最新 wx2tg-server 并核对 /api/Tools/ProtocolVersion 生效版本。
+            For ret=-106, I upgraded to the latest wx2tg-server and verified /api/Tools/ProtocolVersion.
+          required: false

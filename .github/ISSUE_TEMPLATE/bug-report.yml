@@ -1,0 +1,70 @@
+name: 问题反馈 / Bug report
+description: >-
+  反馈 WebUI、Telegram 桥接、消息收发、MCP 或自动化等功能 Bug（微信登录失败请使用「微信登录失败统计」模板）。
+  Report a functional bug in WebUI, Telegram bridge, messaging, MCP, or automations (use the WeChat login template for login failures).
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **提示 / Note：** 如果是**微信扫码/登录失败（如 `ret=-106`、心跳失败、无法弹出二维码等）**，请返回选择 **微信登录失败统计 / WeChat login compatibility** 模板。
+        >
+        > **请勿泄露隐私信息：** 提交前请移除或脱敏 `wxid`、微信号、手机号、Telegram `bot_id` / `username` / `user_id`、Bot Token、WebUI/MCP Token、API Hash、`.env` 及敏感聊天内容。
+  - type: input
+    id: versions
+    attributes:
+      label: 版本信息 / Versions
+      description: >-
+        填写 wechat2tg 版本（滚动标签请附镜像摘要或 commit）与 wx2tg-server 具体版本。
+        Enter the exact wechat2tg version (or image digest/commit) and wx2tg-server version.
+      placeholder: "wechat2tg: rs-v6.2.0 / wx2tg-server: v6.0.45"
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime-mode
+    attributes:
+      label: 运行模式与部署方式 / Runtime mode & deployment
+      options:
+        - Docker Compose（rs-v6：Telegram 桥接 + WebUI）
+        - Docker Compose（rs-v6：独立纯 WebUI 模式）
+        - 源码编译 / 二进制直接运行（rs-v6）
+        - 旧版 Node.js（v6 分支）
+        - 其他 / Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与预期行为 / Problem & expected behavior
+      description: 简明描述发生了什么问题，以及你预期的正常行为。Describe what happened and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro-steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      description: 写明触发问题的操作步骤和相关配置（如话题群模式、独立群模式、浏览器/移动端环境等）。
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或截图（可选） / Redacted logs or screenshots (optional)
+      description: 仅粘贴与问题相关的脱敏日志片段或截图。Paste only relevant redacted log snippets or screenshots.
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy-check
+    attributes:
+      label: 提交前检查 / Before submitting
+      options:
+        - label: >-
+            我已移除或脱敏所有隐私信息（Token、wxid、手机号、Telegram ID/用户名、.env 及私人聊天记录）。
+            I removed or redacted all sensitive and account-identifying information.
+          required: true

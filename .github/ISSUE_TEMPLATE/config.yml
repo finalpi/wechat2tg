@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 常见问题与 -106 登录排查 / FAQ & -106 Login Troubleshooting
+    url: https://github.com/finalpi/wechat2tg/blob/rs-v6/README_zh.md#%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98
+    about: 遇到 ret=-106「你的应用版本过低」、协议预设切换、验证码提示等问题请先查阅文档。
+  - name: Telegram 用户交流群 / Telegram User Group
+    url: https://t.me/+AD02MEZa-og3ZGY1
+    about: 部署配置、日常使用交流与快速互助。
